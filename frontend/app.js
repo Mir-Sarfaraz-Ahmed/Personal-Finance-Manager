@@ -1,26 +1,35 @@
-const API_BASE = (() => {
-  try {
-    const param = new URLSearchParams(window.location.search).get('api');
-    if (param && /^https?:\/\//i.test(param.trim())) {
-      return param.trim().replace(/\/+$/, '');
-    }
-  } catch {
-    // Ignore malformed query string
-  }
-  return 'https://moneta-backend-ckiu.onrender.com';
-})();
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import { isSupabaseConfigured, supabase } from './src/lib/supabase.js';
+import { signIn, signUp, signOut, getSession, onAuthStateChange } from './src/lib/auth.js';
+import {
+  newId,
+  saveLocalAndQueue,
+  softDeleteAndQueue,
+  syncAll,
+  onSyncStatusChange,
+  calculateWalletBalance,
+  loadActiveLocalState,
+  ensureDefaultCategories,
+  resetLocalCache
+} from './src/lib/sync.js';
+import {
+  buildYorikoBackup,
+  downloadBackupFile,
+  parseAndNormalizeBackup,
+  applyBackupImport
+} from './src/lib/backup.js';
+import {
+  PRESET_AVATARS,
+  renderUserAvatar,
+  cropImageFileToDataUrl
+} from './src/lib/avatars.js';
 
 const STORAGE_KEYS = {
-  token: 'moneta_token',
-  user: 'moneta_user',
-  accounts: 'moneta_accounts',
-  transactions: 'moneta_transactions',
-  pendingTxns: 'moneta_pending_txns',
-  theme: 'moneta_theme',
-  accent: 'moneta_accent',
-  customCategories: 'moneta_custom_categories',
-  sidebarCollapsed: 'moneta_sidebar_collapsed',
-  debts: 'moneta_debts'
+  theme: 'yoriko_theme',
+  accent: 'yoriko_accent',
+  sidebarCollapsed: 'yoriko_sidebar_collapsed',
+  avatar: 'yoriko_avatar'
 };
 
 const EXPENSE_CATEGORIES = [
@@ -91,18 +100,26 @@ function writeJson(key, value) {
 }
 
 const state = {
-  token: localStorage.getItem(STORAGE_KEYS.token) || null,
-  user: readObjectJson(STORAGE_KEYS.user),
-  accounts: readArrayJson(STORAGE_KEYS.accounts),
-  transactions: readArrayJson(STORAGE_KEYS.transactions),
-  pendingTxns: readArrayJson(STORAGE_KEYS.pendingTxns),
-  debts: readArrayJson(STORAGE_KEYS.debts),
+  session: null,
+  user: null,
+  profile: null,
+  accounts: [],
+  transactions: [],
+  categories: [],
+  debts: [],
+  pendingTxIds: new Set(),
+  pendingCount: 0,
+  syncStatus: navigator.onLine ? 'synced' : 'offline',
+  syncError: null,
   debtFilter: 'all',
   activeView: 'overview',
   selectedAccountId: 'all',
   historyWalletIds: [],
   visibleTxLimit: 15,
   pendingExportFormat: null,
+  pendingBackupImport: null,
+  isImportingBackup: false,
+  isExportingBackup: false,
   authMode: 'login',
   isSyncing: false,
   pendingResync: false,
@@ -124,8 +141,9 @@ const state = {
   isAuthenticating: false,
   isOffline: !navigator.onLine,
   theme: localStorage.getItem(STORAGE_KEYS.theme) || 'dark',
-  accent: localStorage.getItem(STORAGE_KEYS.accent) || 'emerald',
-  customCategories: readArrayJson(STORAGE_KEYS.customCategories),
+  accent: normalizeThemeAccent(localStorage.getItem(STORAGE_KEYS.accent)),
+  avatar: localStorage.getItem(STORAGE_KEYS.avatar) || '',
+  pendingAvatar: '',
   sidebarCollapsed: localStorage.getItem(STORAGE_KEYS.sidebarCollapsed) === '1',
   keypadValue: '',
   debtKeypadValue: '',
@@ -137,7 +155,8 @@ const state = {
   calendarMonth: new Date().getMonth(),
   debtCalYear: new Date().getFullYear(),
   debtCalMonth: new Date().getMonth(),
-  lastFocusedEl: null
+  lastFocusedEl: null,
+  lastUsedWalletId: null
 };
 
 function $(id) {
@@ -206,7 +225,7 @@ function animateValue(el, start, end, duration = 320, formatter = formatCurrency
 }
 
 function getOpenModalBackdrop() {
-  const ids = ['settle-debt-modal', 'debt-modal', 'delete-tx-modal', 'export-confirm-modal', 'delete-wallet-modal', 'modalBackdrop', 'wallet-modal', 'category-modal', 'profile-modal'];
+  const ids = ['backup-modal', 'settle-debt-modal', 'debt-modal', 'delete-tx-modal', 'export-confirm-modal', 'delete-wallet-modal', 'modalBackdrop', 'wallet-modal', 'category-modal', 'profile-modal'];
   for (const id of ids) {
     const el = $(id);
     if (el && !el.classList.contains('hidden')) return el;
@@ -261,10 +280,7 @@ function triggerViewFade(el) {
 }
 
 function generateClientTxnId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `txn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return newId();
 }
 
 function formatCurrency(amount) {
@@ -314,13 +330,44 @@ function showToast(message) {
   showToast._timer = setTimeout(() => toast.classList.add('hidden'), 3000);
 }
 
-// Theme & Accent Engine
+// Theme & Accent Engine (4 Curated Themes: crimson default, emerald, sky, mono)
+function normalizeThemeAccent(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'crimson' || val === 'pink' || val === 'rose' || val === 'red') return 'crimson';
+  if (val === 'emerald' || val === 'green' || val === 'matcha') return 'emerald';
+  if (val === 'sky' || val === 'cyan' || val === 'blue' || val === 'kyoto') return 'sky';
+  if (val === 'mono' || val === 'obsidian' || val === 'slate' || val === 'neutral') return 'mono';
+  return 'crimson';
+}
+
+function getActiveChartPalette() {
+  const cs = getComputedStyle(document.documentElement);
+  const read = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+  return {
+    inflow: read('--chart-inflow', '#22C55E'),
+    outflow: read('--chart-outflow', '#D92B2B'),
+    slices: [
+      read('--chart-slice-1', '#D92B2B'),
+      read('--chart-slice-2', '#F97316'),
+      read('--chart-slice-3', '#EAB308'),
+      read('--chart-slice-4', '#10B981'),
+      read('--chart-slice-5', '#FB7185'),
+      read('--chart-slice-6', '#64748B')
+    ]
+  };
+}
+
+function syncThemeCardSelection(accent) {
+  document.querySelectorAll('#profile-theme-grid .theme-card').forEach((btn) => {
+    const isActive = btn.dataset.themeChoice === accent;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-checked', String(isActive));
+  });
+}
+
 function applyThemeAndAccent(themeMode, accentColor) {
   const theme = (themeMode || 'dark').toLowerCase() === 'light' ? 'light' : 'dark';
-  const validAccents = ['emerald', 'cyan', 'pink', 'amber', 'violet'];
-  const accent = validAccents.includes((accentColor || '').toLowerCase())
-    ? accentColor.toLowerCase()
-    : 'emerald';
+  const accent = normalizeThemeAccent(accentColor);
 
   state.theme = theme;
   state.accent = accent;
@@ -332,140 +379,400 @@ function applyThemeAndAccent(themeMode, accentColor) {
 
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute('content', theme === 'light' ? '#f2f2f7' : '#000000');
+    metaTheme.setAttribute('content', theme === 'light' ? '#F5F5F7' : '#0A0A0C');
   }
 
-  const icon = $('theme-toggle-icon');
-  const label = $('theme-toggle-label');
-  if (icon) icon.textContent = theme === 'light' ? '☀' : '☾';
-  if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
+  const isLight = theme === 'light';
+  const modeSwitch = $('sidebar-mode-switch');
+  if (modeSwitch) modeSwitch.dataset.mode = theme;
+  $('mode-btn-light')?.classList.toggle('active', isLight);
+  $('mode-btn-dark')?.classList.toggle('active', !isLight);
+  $('mode-btn-light')?.setAttribute('aria-pressed', String(isLight));
+  $('mode-btn-dark')?.setAttribute('aria-pressed', String(!isLight));
 
-  document.querySelectorAll('.accent-swatch').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.accentChoice === accent);
+  const toggleLabel = isLight ? 'Switch to dark mode' : 'Switch to light mode';
+  ['landing-theme-toggle', 'auth-theme-toggle'].forEach((id) => {
+    const btn = $(id);
+    if (!btn) return;
+    btn.setAttribute('aria-label', toggleLabel);
+    btn.setAttribute('title', toggleLabel);
+    btn.setAttribute('aria-pressed', String(isLight));
   });
+
+  syncThemeCardSelection(accent);
+
+  // Immediately re-render Cash Flow & Donut charts so theme/mode changes update live
+  const appShell = $('app-shell');
+  if (appShell && !appShell.classList.contains('hidden')) {
+    const scoped = getScopedTransactions(getEffectiveTransactions());
+    renderBarChart(scoped);
+    renderDonutChart(scoped);
+  }
 }
 
 async function persistThemePreference(themeMode, accentColor) {
   triggerHaptic(8);
+  const root = document.documentElement;
+  root.classList.add('theme-transitioning');
+  clearTimeout(persistThemePreference._timer);
   applyThemeAndAccent(themeMode, accentColor);
-  if (state.user) {
-    state.user.themeMode = state.theme.toUpperCase();
-    state.user.accentColor = state.accent;
-    writeJson(STORAGE_KEYS.user, state.user);
-  }
-  if (!state.token || !navigator.onLine) return;
-  try {
-    const updated = await apiRequest('/api/users/me', {
-      method: 'PUT',
-      body: JSON.stringify({
-        themeMode: state.theme.toUpperCase(),
-        accentColor: state.accent
-      })
-    });
-    if (updated) {
-      state.user = updated;
-      writeJson(STORAGE_KEYS.user, updated);
-    }
-  } catch (err) {
-    if (!state.isOffline) {
-      showToast(err.message || 'Saved theme locally; cloud sync pending.');
-    }
-  }
+  persistThemePreference._timer = setTimeout(() => {
+    root.classList.remove('theme-transitioning');
+  }, 240);
 }
 
-// Standardized API Helper
-async function apiRequest(path, options = {}) {
-  const headers = {
-    'Content-Type': 'application/json',
-    ...(options.headers || {})
-  };
-  if (state.token) {
-    headers.Authorization = `Bearer ${state.token}`;
+// Local Dexie State Helpers & Auth Lifecycle
+function getCurrentUserId() {
+  return state.session?.user?.id || state.user?.id || null;
+}
+
+function getIsoDatePart(isoValue) {
+  if (!isoValue) return getLocalIsoDate(0);
+  const str = String(isoValue);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return str.slice(0, 10);
+  const y = parsed.getFullYear();
+  const m = String(parsed.getMonth() + 1).padStart(2, '0');
+  const d = String(parsed.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function toOccurredAtIso(dateStr) {
+  if (!dateStr) return new Date().toISOString();
+  if (String(dateStr).includes('T')) return dateStr;
+  const now = new Date();
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const local = new Date(y, (m || 1) - 1, d || 1, now.getHours(), now.getMinutes(), now.getSeconds());
+  return Number.isNaN(local.getTime()) ? new Date().toISOString() : local.toISOString();
+}
+
+function getDisplayName() {
+  return (
+    state.profile?.display_name ||
+    state.profile?.full_name ||
+    state.session?.user?.user_metadata?.full_name ||
+    (state.session?.user?.email ? state.session.user.email.split('@')[0] : null) ||
+    'Yoriko User'
+  );
+}
+
+async function refreshFromDexie() {
+  const userId = getCurrentUserId();
+  if (!userId) {
+    state.profile = null;
+    state.accounts = [];
+    state.categories = [];
+    state.transactions = [];
+    state.debts = [];
+    state.pendingTxIds = new Set();
+    state.pendingCount = 0;
+    return;
   }
 
-  let response;
-  try {
-    response = await fetch(`${API_BASE}${path}`, {
-      ...options,
-      headers
-    });
-  } catch (err) {
-    if (err && err.name === 'AbortError') {
-      const timeoutErr = new Error("Server took too long to respond—please tap Sign in again now that it's awake");
-      timeoutErr.isTimeoutError = true;
-      throw timeoutErr;
-    }
-    state.isOffline = true;
-    const netErr = new Error('Network error. Check your internet connection.');
-    netErr.isNetworkError = true;
-    throw netErr;
-  }
+  const local = await loadActiveLocalState(userId);
+  state.profile = local.profile;
+  state.accounts = local.wallets;
+  state.categories = local.categories;
+  state.transactions = local.transactions;
+  state.debts = local.debts;
+  state.pendingTxIds = local.pendingTxIds;
+  state.pendingCount = local.pendingCount;
 
-  const isAuthEndpoint = path.startsWith('/api/auth/');
-  if (response.status === 401 && !isAuthEndpoint) {
-    handleUnauthorized();
-    throw new Error('Session expired. Please sign in again.');
-  }
-
-  if (response.status === 204) {
-    return null;
-  }
-
-  const text = await response.text();
-  let data = null;
-  if (text) {
+  // Hydrate avatar from local cache first, then reconcile with profile / auth metadata
+  const remoteAvatar =
+    state.profile?.avatar_url ||
+    state.session?.user?.user_metadata?.avatar_url ||
+    '';
+  if (!state.avatar && remoteAvatar) {
+    state.avatar = remoteAvatar;
     try {
-      data = JSON.parse(text);
+      localStorage.setItem(STORAGE_KEYS.avatar, remoteAvatar);
     } catch {
-      data = null;
+      // Ignore storage quota errors
     }
   }
-
-  if (!response.ok) {
-    const msg = (data && (data.error || data.message)) ||
-      (response.status === 401 ? 'Invalid email or password.' : `Request failed (${response.status})`);
-    const err = new Error(msg);
-    err.status = response.status;
-    throw err;
-  }
-
-  return data;
 }
 
-function handleUnauthorized() {
-  clearSession();
-  showAuthView('Session expired. Please sign in again.');
-}
-
-function clearSession() {
-  state.token = null;
+async function clearSession(wipeDb = true) {
+  state.session = null;
   state.user = null;
+  state.profile = null;
   state.accounts = [];
+  state.categories = [];
   state.transactions = [];
-  state.pendingTxns = [];
   state.debts = [];
+  state.pendingTxIds = new Set();
+  state.pendingCount = 0;
   state.selectedAccountId = 'all';
   state.historyWalletIds = [];
   state.visibleTxLimit = 15;
   state.pendingExportFormat = null;
-  localStorage.removeItem(STORAGE_KEYS.token);
-  localStorage.removeItem(STORAGE_KEYS.user);
-  localStorage.removeItem(STORAGE_KEYS.accounts);
-  localStorage.removeItem(STORAGE_KEYS.transactions);
-  localStorage.removeItem(STORAGE_KEYS.pendingTxns);
-  localStorage.removeItem(STORAGE_KEYS.debts);
+  state.lastUsedWalletId = null;
+  if (wipeDb) {
+    state.avatar = '';
+    state.pendingAvatar = '';
+    localStorage.removeItem(STORAGE_KEYS.avatar);
+    await resetLocalCache().catch(() => {});
+  }
   document.documentElement.classList.remove('has-session');
 }
 
-// Auth Views
-function showAuthView(errorMessage = '') {
+// Environment Detection & Auth / Landing Views
+function isNativePlatform() {
+  return Boolean(window.Capacitor?.isNativePlatform?.());
+}
+
+function shouldBypassLanding() {
+  if (isNativePlatform()) return true;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return window.location.hash === '#app' || params.get('app') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function triggerAuthCardEnter() {
+  const card = $('auth-card');
+  if (!card) return;
+  card.classList.remove('is-entering');
+  void card.offsetWidth;
+  card.classList.add('is-entering');
+}
+
+function triggerAuthShake() {
+  const card = $('auth-card');
+  if (!card) return;
+  card.classList.remove('auth-shake');
+  void card.offsetWidth;
+  card.classList.add('auth-shake');
+}
+
+function showLandingView(options = {}) {
+  const { fromIntro = false } = options;
   document.documentElement.classList.remove('has-session');
+  $('app-shell')?.classList.add('hidden');
+  $('app-shell')?.classList.remove('sheet-open');
+  $('auth-view')?.classList.add('hidden');
+
+  const landing = $('landing-view');
+  if (!landing) return;
+  landing.classList.remove('hidden');
+
+  const emblem = $('landing-hero-mark');
+  if (emblem) {
+    // Never replay duplicate Sun-Cut when handed off from #intro-stage
+    emblem.classList.remove('yoriko-suncut', 'is-playing');
+    if (!fromIntro) {
+      emblem.classList.add('yoriko-suncut');
+      void emblem.getBoundingClientRect();
+      emblem.classList.add('is-playing');
+    }
+  }
+  if (!fromIntro) {
+    triggerViewFade(landing);
+  }
+}
+
+let bootIntroStarted = false;
+let bootIntroFinished = false;
+
+function unlockIntroScroll() {
+  document.documentElement.classList.remove('intro-locking');
+  document.body.classList.remove('intro-locking');
+}
+
+function dismissIntroImmediately() {
+  bootIntroFinished = true;
+  const stage = $('intro-stage');
+  if (stage) stage.classList.add('hidden');
+  unlockIntroScroll();
+}
+
+function isElementVisibleInViewport(el) {
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.opacity === '0') return false;
+  return (
+    rect.right > 0 &&
+    rect.left < window.innerWidth &&
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight
+  );
+}
+
+function resolveIntroTargetSvg(destination) {
+  if (destination === 'landing') {
+    const heroMark = $('landing-hero-mark');
+    if (isElementVisibleInViewport(heroMark)) return heroMark;
+    const navMark = $('landing-nav-mark');
+    if (isElementVisibleInViewport(navMark)) return navMark;
+    return null;
+  }
+  if (destination === 'auth') {
+    const authMark = $('auth-logo-mark');
+    return isElementVisibleInViewport(authMark) ? authMark : null;
+  }
+  if (destination === 'app') {
+    const sidebarMark = $('sidebar-logo-mark');
+    return isElementVisibleInViewport(sidebarMark) ? sidebarMark : null;
+  }
+  return null;
+}
+
+function prepareDestinationBloom(destination) {
+  if (destination === 'landing') {
+    const landing = $('landing-view');
+    if (landing) {
+      landing.classList.remove('is-intro-revealed');
+      landing.classList.add('is-intro-prepared');
+    }
+  } else if (destination === 'auth') {
+    const card = $('auth-card');
+    if (card) {
+      card.classList.remove('is-entering', 'is-intro-revealed');
+      card.classList.add('is-intro-prepared');
+    }
+  }
+}
+
+function revealDestinationBloom(destination) {
+  if (destination === 'landing') {
+    const landing = $('landing-view');
+    if (landing) {
+      landing.classList.add('is-intro-revealed');
+      setTimeout(() => landing.classList.remove('is-intro-prepared', 'is-intro-revealed'), 820);
+    }
+  } else if (destination === 'auth') {
+    const card = $('auth-card');
+    if (card) {
+      card.classList.add('is-intro-revealed');
+      setTimeout(() => card.classList.remove('is-intro-prepared', 'is-intro-revealed'), 820);
+    }
+  }
+}
+
+/**
+ * Three-Phase FLIP Shared-Element Boot Intro:
+ * Phase 1 (0 -> 850ms): Centered Sun-Cut Y mark on solid backdrop.
+ * Phase 2 (850 -> 1470ms): Backdrop fades + mover glides pixel-exact into target SVG.
+ * Phase 3: Same-frame handoff restoring targetSvg visibility & removing #intro-stage.
+ */
+function runBootIntro(destination) {
+  if (bootIntroStarted || bootIntroFinished) return;
+  bootIntroStarted = true;
+
+  const stage = $('intro-stage');
+  const mover = $('intro-logo-mover');
+  const moverSvg = $('intro-mover-svg');
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+  if (!stage || !mover || !moverSvg || reducedMotion) {
+    dismissIntroImmediately();
+    return;
+  }
+
+  document.documentElement.classList.add('intro-locking');
+  document.body.classList.add('intro-locking');
+  stage.classList.remove('hidden', 'is-gliding', 'is-fading-fallback');
+
+  // Prepare staggered child elements behind the opaque backdrop (never hiding view wrapper/bg)
+  prepareDestinationBloom(destination);
+
+  // Resolve target SVG while destination view is already laid out behind backdrop
+  const targetSvg = resolveIntroTargetSvg(destination);
+  if (targetSvg) {
+    targetSvg.style.visibility = 'hidden';
+  }
+
+  // Phase 1: Start centered Sun-Cut animation (animation-fill-mode: both keeps end state steady)
+  moverSvg.classList.remove('is-playing');
+  void moverSvg.getBoundingClientRect();
+  moverSvg.classList.add('is-playing');
+
+  let handedOff = false;
+  const finishHandoff = () => {
+    if (handedOff) return;
+    handedOff = true;
+    bootIntroFinished = true;
+    // Restore target SVG & hide stage in the exact same frame for zero flicker
+    if (targetSvg) {
+      targetSvg.style.visibility = '';
+    }
+    stage.classList.add('hidden');
+    stage.classList.remove('is-gliding', 'is-fading-fallback');
+    mover.style.transform = '';
+    unlockIntroScroll();
+  };
+
+  // Phase 2: Backdrop Fade + FLIP Logo Glide (at 850ms)
+  setTimeout(() => {
+    const liveTarget = targetSvg && isElementVisibleInViewport(targetSvg) ? targetSvg : null;
+    if (!liveTarget) {
+      if (targetSvg) targetSvg.style.visibility = '';
+      revealDestinationBloom(destination);
+      stage.classList.add('is-fading-fallback');
+      setTimeout(finishHandoff, 480);
+      return;
+    }
+
+    const startRect = moverSvg.getBoundingClientRect();
+    const targetRect = liveTarget.getBoundingClientRect();
+
+    const dx = (targetRect.left + targetRect.width / 2) - (startRect.left + startRect.width / 2);
+    const dy = (targetRect.top + targetRect.height / 2) - (startRect.top + startRect.height / 2);
+    const scale = targetRect.width / startRect.width;
+
+    // Force layout read so initial states are committed before starting transitions
+    void mover.offsetWidth;
+
+    const onTransitionEnd = (e) => {
+      if (e.target === mover && e.propertyName === 'transform') {
+        mover.removeEventListener('transitionend', onTransitionEnd);
+        finishHandoff();
+      }
+    };
+    mover.addEventListener('transitionend', onTransitionEnd);
+
+    // Phase 3 safety fallback in case transitionend doesn't fire
+    setTimeout(() => {
+      mover.removeEventListener('transitionend', onTransitionEnd);
+      finishHandoff();
+    }, 750);
+
+    // Double rAF guarantees initial hidden child + opaque backdrop states are committed
+    // before backdrop fade, logo glide, and child transitions start together
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        stage.classList.add('is-gliding');
+        mover.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+        revealDestinationBloom(destination);
+      });
+    });
+  }, 850);
+}
+
+function showAuthView(errorMessage = '', mode = null, animateEnter = true) {
+  document.documentElement.classList.remove('has-session');
+  $('landing-view')?.classList.add('hidden');
   const authView = $('auth-view');
   const appShell = $('app-shell');
   appShell.classList.add('hidden');
   appShell.classList.remove('sheet-open');
   authView.classList.remove('hidden');
-  triggerViewFade(authView);
+
+  const backBtn = $('auth-back-landing');
+  if (backBtn) backBtn.classList.toggle('hidden', isNativePlatform());
+
+  if (mode === 'login' || mode === 'register') {
+    setAuthMode(mode);
+  }
+  if (animateEnter) {
+    triggerAuthCardEnter();
+  }
 
   const errEl = $('auth-error');
   if (errorMessage) {
@@ -476,12 +783,16 @@ function showAuthView(errorMessage = '') {
   }
 }
 
-function showAppShell() {
+function showAppShell(options = {}) {
+  const { fromIntro = false } = options;
   document.documentElement.classList.add('has-session');
+  $('landing-view')?.classList.add('hidden');
   $('auth-view').classList.add('hidden');
   const appShell = $('app-shell');
   appShell.classList.remove('hidden');
-  triggerViewFade(appShell);
+  if (!fromIntro) {
+    triggerViewFade(appShell);
+  }
   renderAll();
 }
 
@@ -489,6 +800,14 @@ function setAuthMode(mode) {
   triggerHaptic(8);
   state.authMode = mode;
   const isRegister = mode === 'register';
+  const tabsEl = $('auth-tabs');
+  if (tabsEl) tabsEl.dataset.mode = isRegister ? 'register' : 'login';
+  const subtitleEl = $('auth-subtitle');
+  if (subtitleEl) {
+    subtitleEl.textContent = isRegister
+      ? 'Start your private ledger in seconds.'
+      : 'Welcome back to your personal ledger.';
+  }
   $('auth-tab-login').classList.toggle('active', !isRegister);
   $('auth-tab-register').classList.toggle('active', isRegister);
   $('auth-tab-login').setAttribute('aria-selected', String(!isRegister));
@@ -506,6 +825,13 @@ async function handleAuthSubmit(event) {
   const errEl = $('auth-error');
   errEl.classList.add('hidden');
 
+  if (!isSupabaseConfigured) {
+    errEl.textContent = 'Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to frontend/.env.local and rebuild.';
+    errEl.classList.remove('hidden');
+    triggerAuthShake();
+    return;
+  }
+
   const email = $('auth-email').value.trim();
   const password = $('auth-password').value;
   const fullName = $('auth-name').value.trim();
@@ -513,11 +839,13 @@ async function handleAuthSubmit(event) {
   if (state.authMode === 'register' && !fullName) {
     errEl.textContent = 'Full name is required.';
     errEl.classList.remove('hidden');
+    triggerAuthShake();
     return;
   }
   if (!email || password.length < 6) {
     errEl.textContent = 'Enter a valid email and a password of at least 6 characters.';
     errEl.classList.remove('hidden');
+    triggerAuthShake();
     return;
   }
 
@@ -527,69 +855,64 @@ async function handleAuthSubmit(event) {
   state.isAuthenticating = true;
   setButtonBusy(submitBtn, true, busyLabel);
 
-  const controller = new AbortController();
-  const coldStartTimer = setTimeout(() => {
-    if (state.isAuthenticating) {
-      setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> <span>Waking up server... (~40s)</span>');
-    }
-  }, 5000);
-  const timeoutTimer = setTimeout(() => {
-    controller.abort();
-  }, 75000);
-
   try {
-    const endpoint = state.authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
-    const payload = state.authMode === 'register'
-      ? { fullName, email, password }
-      : { email, password };
-
-    const auth = await apiRequest(endpoint, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-      signal: controller.signal
-    });
-
-    state.token = auth.token;
-    state.user = auth.user;
-    localStorage.setItem(STORAGE_KEYS.token, auth.token);
-    writeJson(STORAGE_KEYS.user, auth.user);
-
-    if (auth.user) {
-      applyThemeAndAccent(auth.user.themeMode, auth.user.accentColor);
+    if (state.authMode === 'register') {
+      const data = await signUp(email, password, fullName);
+      if (!data?.session) {
+        $('auth-form').reset();
+        setAuthMode('login');
+        errEl.textContent = 'Account created! Please check your email to confirm, then sign in.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      state.session = data.session;
+      state.user = data.session.user;
+    } else {
+      const data = await signIn(email, password);
+      state.session = data.session;
+      state.user = data.session?.user || null;
     }
 
     $('auth-form').reset();
-    showAppShell();
-    await syncAndRefresh();
+    await bootstrapSignedInSession();
   } catch (err) {
-    errEl.textContent = err.isTimeoutError
-      ? "Server took too long to respond—please tap Sign in again now that it's awake"
-      : (err.message || 'Authentication failed.');
+    errEl.textContent = err?.message || 'Authentication failed.';
     errEl.classList.remove('hidden');
+    triggerAuthShake();
   } finally {
-    clearTimeout(coldStartTimer);
-    clearTimeout(timeoutTimer);
     state.isAuthenticating = false;
     setButtonBusy(submitBtn, false, '', idleLabel);
   }
 }
 
-// Sync & Offline Queue
-function deduplicatePendingQueue() {
-  const seen = new Set();
-  const serverIds = new Set(
-    state.transactions.map((t) => t.clientTxnId).filter(Boolean)
-  );
-  const cleaned = [];
-  for (const tx of state.pendingTxns) {
-    if (!tx || typeof tx !== 'object') continue;
-    const id = tx.clientTxnId || generateClientTxnId();
-    if (seen.has(id) || serverIds.has(id)) continue;
-    seen.add(id);
-    cleaned.push({ ...tx, clientTxnId: id });
+async function bootstrapSignedInSession(options = {}) {
+  const { fromIntro = false } = options;
+  await refreshFromDexie();
+  showAppShell({ fromIntro });
+  if (fromIntro) {
+    // Wait for real layout behind backdrop, then launch FLIP intro into dashboard
+    requestAnimationFrame(() => runBootIntro('app'));
   }
-  state.pendingTxns = cleaned;
-  writeJson(STORAGE_KEYS.pendingTxns, cleaned);
+  const syncRes = await syncAndRefresh(false);
+  const userId = getCurrentUserId();
+  if (userId && syncRes?.ok) {
+    await ensureDefaultCategories(userId);
+    await refreshFromDexie();
+    renderAll();
+    if (navigator.onLine) {
+      await syncAll(userId, {
+        onComplete: async () => {
+          await refreshFromDexie();
+          renderAll();
+        }
+      });
+    }
+  }
+}
+
+// Sync Status Popover & Engine Bridge
+function deduplicatePendingQueue() {
+  // Handled atomically by db.sync_queue coalescing in src/lib/sync.js
 }
 
 let syncPopoverTimer = null;
@@ -598,15 +921,26 @@ function positionSyncStatusPopover() {
   const popover = $('sync-status-popover');
   const btn = $('sync-status-btn');
   if (!popover || !btn || popover.classList.contains('hidden')) return;
+
   const rect = btn.getBoundingClientRect();
   const popWidth = popover.offsetWidth || 180;
-  const left = Math.min(
-    Math.max(12, rect.right - popWidth),
-    Math.max(12, window.innerWidth - popWidth - 12)
+  const maxWidth = Math.max(120, window.innerWidth - 24);
+  const clampedWidth = Math.min(popWidth, maxWidth);
+
+  // Desired viewport coordinates, clamped inside the visible viewport
+  const viewportLeft = Math.min(
+    Math.max(12, rect.right - clampedWidth),
+    Math.max(12, window.innerWidth - clampedWidth - 12)
   );
-  const top = rect.bottom + 8;
-  popover.style.left = `${left}px`;
-  popover.style.top = `${top}px`;
+  const viewportTop = rect.bottom + 8;
+
+  // Account for .topbar's backdrop-filter creating a fixed containing block
+  // (which shifts origin right when the desktop sidebar is open)
+  const containingBlock = popover.closest('.topbar');
+  const cbRect = containingBlock ? containingBlock.getBoundingClientRect() : { left: 0, top: 0 };
+
+  popover.style.left = `${Math.round(viewportLeft - cbRect.left)}px`;
+  popover.style.top = `${Math.round(viewportTop - cbRect.top)}px`;
 }
 
 function toggleSyncStatusPopover(forceOpen) {
@@ -628,17 +962,19 @@ function toggleSyncStatusPopover(forceOpen) {
   }
 }
 
+let syncCollapseTimer = null;
+let prevSyncState = null;
+
 function updateSyncBadge() {
   const btn = $('sync-status-btn');
-  const dotEl = btn?.querySelector('.sync-status-dot');
-  const countEl = $('sync-status-count');
+  const labelEl = $('sync-status-label');
   const popover = $('sync-status-popover');
   const popoverTextEl = $('sync-status-popover-text');
   const storageLabel = $('storage-label');
   const resyncBtn = $('resync-btn');
   if (!btn) return;
 
-  const pendingCount = state.pendingTxns.length;
+  const pendingCount = state.pendingCount || 0;
 
   if (resyncBtn) {
     resyncBtn.classList.toggle('is-syncing', state.isSyncing);
@@ -647,34 +983,72 @@ function updateSyncBadge() {
   }
 
   let syncState = 'synced';
+  let pillLabel = 'Synced';
   let popoverText = 'Synced · Up to date';
-  let showCount = false;
+  let titleText = 'Synced';
 
-  if (state.isSyncing) {
+  if (state.isSyncing || state.syncStatus === 'syncing') {
     syncState = 'syncing';
-    popoverText = 'Syncing with Moneta Cloud...';
-    if (storageLabel) storageLabel.innerHTML = '<i></i> Syncing with Moneta Cloud...';
-  } else if (state.isOffline || !navigator.onLine || pendingCount > 0) {
+    pillLabel = 'Syncing…';
+    popoverText = 'Syncing with Yoriko Cloud...';
+    titleText = 'Syncing…';
+    if (storageLabel) storageLabel.innerHTML = '<i></i> Syncing with Yoriko Cloud...';
+  } else if (state.syncStatus === 'error') {
+    syncState = 'error';
+    pillLabel = 'Sync error';
+    popoverText = state.syncError
+      ? `Sync error · ${state.syncError}`
+      : `Sync error · ${pendingCount} pending`;
+    titleText = popoverText;
+    if (storageLabel) storageLabel.innerHTML = `<i></i> Sync error${pendingCount > 0 ? ` · ${pendingCount} pending` : ''}`;
+  } else if (state.isOffline || !navigator.onLine || state.syncStatus === 'offline' || pendingCount > 0) {
     syncState = 'offline';
     if (pendingCount > 0) {
-      showCount = true;
+      pillLabel = `Offline · ${pendingCount}`;
       popoverText = `Offline · ${pendingCount} pending update${pendingCount === 1 ? '' : 's'}`;
       if (storageLabel) storageLabel.innerHTML = `<i></i> Offline queue · ${pendingCount} pending`;
     } else {
+      pillLabel = 'Offline';
       popoverText = 'Offline · All changes saved locally';
       if (storageLabel) storageLabel.innerHTML = '<i></i> Cached locally · Offline';
     }
+    titleText = popoverText;
   } else {
-    if (storageLabel) storageLabel.innerHTML = '<i></i> Synced with Moneta Cloud';
+    if (storageLabel) storageLabel.innerHTML = '<i></i> Synced with Yoriko Cloud';
   }
 
   btn.dataset.sync = syncState;
+  btn.title = titleText;
   btn.setAttribute('aria-label', `Sync status: ${popoverText}`);
-  if (dotEl) dotEl.classList.toggle('hidden', showCount);
-  if (countEl) {
-    countEl.classList.toggle('hidden', !showCount);
-    countEl.textContent = showCount ? String(pendingCount) : '';
+  if (labelEl) labelEl.textContent = pillLabel;
+
+  // Dynamic folding behavior:
+  // - syncing / offline / error: cancel any pending collapse and stay expanded
+  // - transitioning into synced from an active state: hold open ~1.8s, then fold closed
+  // - initial idle boot synced: remain collapsed as compact green dot
+  if (syncState !== 'synced') {
+    if (syncCollapseTimer) {
+      clearTimeout(syncCollapseTimer);
+      syncCollapseTimer = null;
+    }
+    btn.dataset.expanded = 'true';
+  } else if (prevSyncState !== null && prevSyncState !== 'synced') {
+    if (syncCollapseTimer) {
+      clearTimeout(syncCollapseTimer);
+      syncCollapseTimer = null;
+    }
+    btn.dataset.expanded = 'true';
+    syncCollapseTimer = setTimeout(() => {
+      syncCollapseTimer = null;
+      if (btn.dataset.sync === 'synced') {
+        btn.dataset.expanded = 'false';
+      }
+    }, 1800);
+  } else if (prevSyncState === null) {
+    btn.dataset.expanded = 'false';
   }
+  prevSyncState = syncState;
+
   if (popover) popover.dataset.sync = syncState;
   if (popoverTextEl) popoverTextEl.textContent = popoverText;
   if (popover && !popover.classList.contains('hidden')) {
@@ -683,161 +1057,80 @@ function updateSyncBadge() {
 }
 
 async function syncAndRefresh(manual = false) {
-  if (!state.token) return;
+  const userId = getCurrentUserId();
+  if (!userId) return;
+
   if (!navigator.onLine) {
     state.isOffline = true;
-    updateSyncBadge();
-    if (manual) showToast('You are offline. Changes are queued locally.');
-    return;
-  }
-
-  if (state.isSyncing) {
-    state.pendingResync = true;
-    return;
-  }
-
-  state.isSyncing = true;
-  state.isOffline = false;
-  updateSyncBadge();
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 60000);
-
-  try {
-    deduplicatePendingQueue();
-
-    if (state.pendingTxns.length > 0) {
-      const payload = state.pendingTxns.map((tx) => ({
-        accountId: Number(tx.accountId),
-        toAccountId: tx.toAccountId ? Number(tx.toAccountId) : null,
-        amount: Number(tx.amount),
-        description: tx.description,
-        type: tx.type,
-        category: tx.category || null,
-        date: tx.date,
-        clientTxnId: tx.clientTxnId
-      }));
-
-      const syncRes = await apiRequest('/api/transactions/sync', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
-
-      state.pendingTxns = [];
-      writeJson(STORAGE_KEYS.pendingTxns, []);
-
-      if (syncRes && Array.isArray(syncRes.accounts) && Array.isArray(syncRes.transactions)) {
-        state.accounts = syncRes.accounts;
-        state.transactions = syncRes.transactions;
-        writeJson(STORAGE_KEYS.accounts, state.accounts);
-        writeJson(STORAGE_KEYS.transactions, state.transactions);
-      }
-    }
-
-    const [accounts, transactions, user, debtRes] = await Promise.all([
-      apiRequest('/api/accounts', { signal: controller.signal }),
-      apiRequest('/api/transactions', { signal: controller.signal }),
-      apiRequest('/api/users/me', { signal: controller.signal }),
-      apiRequest('/api/debts', { signal: controller.signal }).catch(() => null)
-    ]);
-
-    state.accounts = Array.isArray(accounts) ? accounts : [];
-    state.transactions = Array.isArray(transactions) ? transactions : [];
-    if (debtRes && Array.isArray(debtRes.debts)) {
-      state.debts = debtRes.debts;
-      writeJson(STORAGE_KEYS.debts, state.debts);
-    }
-    if (user) {
-      state.user = user;
-      writeJson(STORAGE_KEYS.user, user);
-      applyThemeAndAccent(user.themeMode, user.accentColor);
-    }
-
-    writeJson(STORAGE_KEYS.accounts, state.accounts);
-    writeJson(STORAGE_KEYS.transactions, state.transactions);
-    state.isOffline = false;
-    if (manual) showToast('Synced with Moneta Cloud');
-  } catch (err) {
-    state.isOffline = true;
-    if (err && (err.isTimeoutError || err.name === 'AbortError')) {
-      showToast('Sync timed out while waking server — please tap Sync again.');
-    } else if (manual || err.status >= 500) {
-      showToast(err.message || 'Sync failed — using cached data.');
-    }
-  } finally {
-    clearTimeout(timeoutId);
-    state.isSyncing = false;
+    await refreshFromDexie();
     updateSyncBadge();
     renderAll();
-
-    if (state.pendingResync) {
-      state.pendingResync = false;
-      syncAndRefresh(false);
-    }
+    if (manual) showToast('You are offline. Changes are saved locally.');
+    return { ok: false, offline: true };
   }
-}
 
-// Effective State (Server + Optimistic Pending Queue)
-function getEffectiveAccounts() {
-  const serverIds = new Set(
-    state.transactions.map((t) => t.clientTxnId).filter(Boolean)
-  );
-  const map = new Map();
-  const list = state.accounts.map((acc) => {
-    const copy = { ...acc, currentBalance: Number(acc.currentBalance ?? acc.initialBalance ?? 0) };
-    map.set(copy.id, copy);
-    return copy;
+  const res = await syncAll(userId, {
+    onComplete: async () => {
+      await refreshFromDexie();
+      renderAll();
+    }
   });
 
-  for (const pending of state.pendingTxns) {
-    if (pending.clientTxnId && serverIds.has(pending.clientTxnId)) continue;
-    const amt = Number(pending.amount) || 0;
-    const src = map.get(Number(pending.accountId));
-    if (pending.type === 'INCOME' && src) {
-      src.currentBalance += amt;
-    } else if (pending.type === 'EXPENSE' && src) {
-      src.currentBalance -= amt;
-    } else if (pending.type === 'TRANSFER') {
-      if (src) src.currentBalance -= amt;
-      const dst = map.get(Number(pending.toAccountId));
-      if (dst) dst.currentBalance += amt;
-    }
+  if (manual) {
+    if (res.ok) showToast('Synced with Yoriko Cloud');
+    else if (res.offline) showToast('Offline — changes queued locally.');
+    else if (res.error) showToast(res.error);
   }
-  return list;
+  return res;
+}
+
+// Effective State (Derived from Dexie.js Local Store)
+function getEffectiveAccounts() {
+  return state.accounts.map((acc) => ({
+    ...acc,
+    initialBalance: Number(acc.initial_balance ?? 0),
+    currentBalance: calculateWalletBalance(acc, state.transactions)
+  }));
 }
 
 function getEffectiveTransactions() {
-  const serverIds = new Set(
-    state.transactions.map((t) => t.clientTxnId).filter(Boolean)
+  const accountMap = new Map(state.accounts.map((a) => [String(a.id), a.name]));
+  const categoryMap = new Map(
+    state.categories.map((c) => [String(c.id), c.icon ? `${c.icon} ${c.name}` : c.name])
   );
-  const accountMap = new Map(state.accounts.map((a) => [a.id, a.name]));
 
-  const pendingDisplay = state.pendingTxns
-    .filter((p) => !p.clientTxnId || !serverIds.has(p.clientTxnId))
-    .map((p) => ({
-      id: p.clientTxnId,
-      accountId: Number(p.accountId),
-      accountName: accountMap.get(Number(p.accountId)) || 'Wallet',
-      toAccountId: p.toAccountId ? Number(p.toAccountId) : null,
-      toAccountName: p.toAccountId ? (accountMap.get(Number(p.toAccountId)) || 'Wallet') : null,
-      amount: Number(p.amount),
-      description: p.description,
-      type: p.type,
-      category: p.category || (p.type === 'TRANSFER' ? 'Transfer' : p.description),
-      date: p.date,
-      clientTxnId: p.clientTxnId,
-      isPending: true
-    }));
+  return state.transactions.map((tx) => {
+    const typeUpper = String(tx.type || 'expense').toUpperCase();
+    const walletId = tx.wallet_id != null ? String(tx.wallet_id) : '';
+    const toWalletId = tx.to_wallet_id != null ? String(tx.to_wallet_id) : null;
+    const catLabel = typeUpper === 'TRANSFER'
+      ? 'Transfer'
+      : (categoryMap.get(String(tx.category_id)) || 'General');
+    const noteText = tx.description ?? tx.note ?? '';
 
-  return [...pendingDisplay, ...state.transactions];
+    return {
+      ...tx,
+      id: String(tx.id),
+      accountId: walletId,
+      accountName: accountMap.get(walletId) || 'Wallet',
+      toAccountId: toWalletId,
+      toAccountName: toWalletId ? (accountMap.get(toWalletId) || 'Wallet') : null,
+      amount: Number(tx.amount) || 0,
+      description: noteText || catLabel,
+      type: typeUpper,
+      category: catLabel,
+      categoryId: tx.category_id || null,
+      date: getIsoDatePart(tx.occurred_at || tx.created_at),
+      isPending: state.pendingTxIds.has(String(tx.id))
+    };
+  });
 }
 
 function getScopedTransactions(allTxns) {
   if (state.selectedAccountId === 'all') return allTxns;
-  const targetId = Number(state.selectedAccountId);
+  const targetId = String(state.selectedAccountId);
   return allTxns.filter(
-    (tx) => Number(tx.accountId) === targetId || Number(tx.toAccountId) === targetId
+    (tx) => String(tx.accountId) === targetId || (tx.toAccountId && String(tx.toAccountId) === targetId)
   );
 }
 
@@ -849,12 +1142,12 @@ function renderAll() {
   const accounts = getEffectiveAccounts();
   if (
     state.selectedAccountId !== 'all' &&
-    !accounts.some((a) => a.id === Number(state.selectedAccountId))
+    !accounts.some((a) => String(a.id) === String(state.selectedAccountId))
   ) {
     state.selectedAccountId = 'all';
   }
-  const validAccountIds = new Set(accounts.map((a) => Number(a.id)));
-  state.historyWalletIds = state.historyWalletIds.filter((id) => validAccountIds.has(Number(id)));
+  const validAccountIds = new Set(accounts.map((a) => String(a.id)));
+  state.historyWalletIds = state.historyWalletIds.filter((id) => validAccountIds.has(String(id)));
 
   const allTxns = getEffectiveTransactions();
   const scopedTxns = getScopedTransactions(allTxns);
@@ -869,18 +1162,18 @@ function renderAll() {
 }
 
 function renderProfileAndGreeting() {
-  const fullName = state.user?.fullName || 'Moneta User';
+  const fullName = getDisplayName();
   const firstName = fullName.split(/\s+/)[0] || 'there';
-  const initials = getInitials(fullName);
 
   $('user-name').textContent = fullName;
-  $('user-initials').textContent = initials;
-  $('top-user-initials').textContent = initials;
+  renderUserAvatar($('user-initials'), { avatar: state.avatar, name: fullName });
+  renderUserAvatar($('top-user-initials'), { avatar: state.avatar, name: fullName });
   $('greeting-name').textContent = firstName;
 
   const emailEl = $('user-email-label');
-  if (emailEl && state.user?.email) {
-    emailEl.textContent = state.user.email;
+  const email = state.profile?.email || state.session?.user?.email;
+  if (emailEl && email) {
+    emailEl.textContent = email;
   }
 
   const dateEl = $('greetingDate');
@@ -900,7 +1193,7 @@ function renderWalletStrip(accounts) {
   let html = `
     <button type="button" class="wallet-card all-card ${state.selectedAccountId === 'all' ? 'active' : ''}" data-account-id="all">
       <div class="wallet-card-top">
-        <span class="wallet-badge">ALL</span>
+        <span class="wallet-badge" data-wallet-type="all">ALL</span>
         <span class="wallet-type-tag">OVERVIEW</span>
       </div>
       <strong class="wallet-name">All Accounts</strong>
@@ -909,19 +1202,21 @@ function renderWalletStrip(accounts) {
   `;
 
   for (const acc of accounts) {
-    const isActive = Number(state.selectedAccountId) === acc.id;
-    const isLow = acc.lowBalanceThreshold != null && Number(acc.currentBalance) <= Number(acc.lowBalanceThreshold);
+    const isActive = String(state.selectedAccountId) === String(acc.id);
     const color = sanitizeColor(acc.color, '#30d158');
+    const walletTypeSlug = String(acc.type || 'cash').trim().toLowerCase();
     const cardGradient = `linear-gradient(135deg, ${color}24 0%, rgba(255,255,255,0.03) 50%, rgba(0,0,0,0.08) 100%)`;
 
     html += `
-      <div class="wallet-card ${isActive ? 'active' : ''}" role="button" tabindex="0" aria-pressed="${isActive}" data-account-id="${acc.id}" style="--wallet-accent:${color}; background-image:${cardGradient}">
+      <div class="wallet-card ${isActive ? 'active' : ''}" role="button" tabindex="0" aria-pressed="${isActive}" data-account-id="${escapeHtml(acc.id)}" style="--wallet-accent:${color}; background-image:${cardGradient}">
         <div class="wallet-card-top">
-          <span class="wallet-badge">${escapeHtml(acc.type || 'WALLET')}</span>
-          <div style="display:flex;align-items:center;gap:6px;">
-            ${isLow ? '<span class="wallet-low-badge pulse">LOW</span>' : ''}
-            <button type="button" class="wallet-quick-edit" data-quick-edit-wallet="${acc.id}" title="Edit wallet" aria-label="Edit ${escapeHtml(acc.name)}">✎</button>
-          </div>
+          <span class="wallet-badge" data-wallet-type="${escapeHtml(walletTypeSlug)}">${escapeHtml(walletTypeSlug.toUpperCase())}</span>
+          <button type="button" class="wallet-quick-edit" data-quick-edit-wallet="${escapeHtml(acc.id)}" title="Edit wallet" aria-label="Edit ${escapeHtml(acc.name)}">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 20h9"/>
+              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+            </svg>
+          </button>
         </div>
         <strong class="wallet-name">${escapeHtml(acc.name)}</strong>
         <span class="wallet-balance">${formatCurrency(acc.currentBalance)}</span>
@@ -944,15 +1239,19 @@ function updateWalletScrollButtons() {
   const strip = $('wallet-strip');
   const leftBtn = $('wallet-scroll-left');
   const rightBtn = $('wallet-scroll-right');
-  if (!strip || !leftBtn || !rightBtn) return;
+  if (!strip) return;
 
   const canScroll = strip.scrollWidth > strip.clientWidth + 2;
+  const hasOverflowRight = canScroll && (strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2);
+  strip.classList.toggle('has-overflow-right', hasOverflowRight);
+
+  if (!leftBtn || !rightBtn) return;
   leftBtn.classList.toggle('hidden', !canScroll);
   rightBtn.classList.toggle('hidden', !canScroll);
   if (!canScroll) return;
 
   leftBtn.disabled = strip.scrollLeft <= 2;
-  rightBtn.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2;
+  rightBtn.disabled = !hasOverflowRight;
 }
 
 function scrollWalletCardIntoView(accountId) {
@@ -971,45 +1270,102 @@ function renderSummary(accounts, scopedTxns) {
   if (state.selectedAccountId === 'all') {
     balance = accounts.reduce((sum, a) => sum + Number(a.currentBalance || 0), 0);
   } else {
-    const selected = accounts.find((a) => a.id === Number(state.selectedAccountId));
+    const selected = accounts.find((a) => String(a.id) === String(state.selectedAccountId));
     balance = selected ? Number(selected.currentBalance || 0) : 0;
     scopeLabel = selected ? `${selected.name} balance` : 'Selected wallet';
   }
 
   let income = 0;
   let expenses = 0;
-  const targetId = state.selectedAccountId === 'all' ? null : Number(state.selectedAccountId);
+  let incomeCount = 0;
+  let expenseCount = 0;
+  const targetId = state.selectedAccountId === 'all' ? null : String(state.selectedAccountId);
 
   for (const tx of scopedTxns) {
     const amt = Number(tx.amount) || 0;
     if (tx.type === 'INCOME') {
       income += amt;
+      incomeCount += 1;
     } else if (tx.type === 'EXPENSE') {
       expenses += amt;
+      expenseCount += 1;
     } else if (tx.type === 'TRANSFER' && targetId !== null) {
-      if (Number(tx.toAccountId) === targetId) income += amt;
-      else if (Number(tx.accountId) === targetId) expenses += amt;
+      if (tx.toAccountId && String(tx.toAccountId) === targetId) {
+        income += amt;
+        incomeCount += 1;
+      } else if (String(tx.accountId) === targetId) {
+        expenses += amt;
+        expenseCount += 1;
+      }
     }
   }
-
-  const savingsRate = income > 0 ? Math.max(0, ((income - expenses) / income) * 100) : 0;
 
   const balEl = $('totalBalance');
   const incEl = $('totalIncome');
   const expEl = $('totalExpenses');
   const savEl = $('savingsRate');
+  const incCountEl = $('incomeCountLabel');
+  const expCountEl = $('expenseCountLabel');
+  const savLabelEl = $('savingsRateLabel');
+  const savMetaEl = $('savingsRateMeta');
 
   $('balance-scope-label').textContent = scopeLabel;
   animateValue(balEl, balEl?._lastNumericValue ?? 0, balance, 320, formatCurrency);
   animateValue(incEl, incEl?._lastNumericValue ?? 0, income, 320, formatCurrency);
   animateValue(expEl, expEl?._lastNumericValue ?? 0, expenses, 320, formatCurrency);
-  animateValue(savEl, savEl?._lastNumericValue ?? 0, savingsRate, 320, (v) => `${v.toFixed(1)}%`);
+
+  if (incCountEl) {
+    incCountEl.textContent = incomeCount > 0 ? `${incomeCount} ${incomeCount === 1 ? 'entry' : 'entries'}` : '';
+  }
+  if (expCountEl) {
+    expCountEl.textContent = expenseCount > 0 ? `${expenseCount} ${expenseCount === 1 ? 'entry' : 'entries'}` : '';
+  }
+
+  if (income > 0 && income > expenses) {
+    const savingsRate = ((income - expenses) / income) * 100;
+    savEl?.classList.remove('savings-negative');
+    animateValue(savEl, savEl?._lastNumericValue ?? 0, savingsRate, 320, (v) => `${v.toFixed(1)}%`);
+    if (savLabelEl) {
+      savLabelEl.textContent = 'Net retained';
+      savLabelEl.className = 'positive-text';
+    }
+    if (savMetaEl) savMetaEl.textContent = 'Of income';
+  } else if (expenses > income) {
+    savEl?.classList.add('savings-negative');
+    if (income > 0) {
+      const savingsRate = ((income - expenses) / income) * 100;
+      animateValue(savEl, savEl?._lastNumericValue ?? 0, savingsRate, 320, (v) => `${v.toFixed(1)}%`);
+      if (savMetaEl) savMetaEl.textContent = 'Deficit';
+    } else {
+      if (savEl?._rafId) {
+        cancelAnimationFrame(savEl._rafId);
+        savEl._rafId = null;
+      }
+      if (savEl) {
+        savEl._lastNumericValue = 0;
+        savEl.textContent = 'Deficit';
+      }
+      if (savMetaEl) savMetaEl.textContent = 'No income';
+    }
+    if (savLabelEl) {
+      savLabelEl.textContent = 'Overspent';
+      savLabelEl.className = 'negative-muted-text';
+    }
+  } else {
+    savEl?.classList.remove('savings-negative');
+    animateValue(savEl, savEl?._lastNumericValue ?? 0, 0, 320, (v) => `${v.toFixed(1)}%`);
+    if (savLabelEl) {
+      savLabelEl.textContent = 'Break-even';
+      savLabelEl.className = 'neutral-text';
+    }
+    if (savMetaEl) savMetaEl.textContent = income > 0 ? 'Of income' : 'No activity';
+  }
 }
 
 function renderBarChart(scopedTxns) {
   const period = $('periodSelect')?.value || 'all';
   const now = new Date();
-  const targetId = state.selectedAccountId === 'all' ? null : Number(state.selectedAccountId);
+  const targetId = state.selectedAccountId === 'all' ? null : String(state.selectedAccountId);
 
   const filtered = period === 'month'
     ? scopedTxns.filter((tx) => {
@@ -1035,10 +1391,10 @@ function renderBarChart(scopedTxns) {
       entry.expense += amt;
       totalExp += amt;
     } else if (tx.type === 'TRANSFER' && targetId !== null) {
-      if (Number(tx.toAccountId) === targetId) {
+      if (tx.toAccountId && String(tx.toAccountId) === targetId) {
         entry.income += amt;
         totalInc += amt;
-      } else if (Number(tx.accountId) === targetId) {
+      } else if (String(tx.accountId) === targetId) {
         entry.expense += amt;
         totalExp += amt;
       }
@@ -1054,11 +1410,17 @@ function renderBarChart(scopedTxns) {
   const yLabels = document.querySelector('.chart-y-labels');
   if (yLabels) {
     yLabels.innerHTML = [1, 0.75, 0.5, 0.25, 0]
-      .map((f) => `<span>${formatCompactCurrency(maxVal * f).replace('₹', '')}</span>`)
+      .map((f) => `<span>${formatCompactCurrency(maxVal * f)}</span>`)
       .join('');
   }
 
   const barGroups = $('barGroups');
+  const tooltip = $('chartTooltip');
+  if (tooltip) {
+    tooltip.classList.add('hidden');
+    tooltip.setAttribute('aria-hidden', 'true');
+  }
+
   if (barGroups) {
     if (sortedKeys.length === 0) {
       barGroups.innerHTML = '<div class="bar-group"><span class="bar-label">No data</span></div>';
@@ -1071,15 +1433,68 @@ function renderBarChart(scopedTxns) {
         const label = Number.isNaN(labelDate.getTime())
           ? key
           : labelDate.toLocaleDateString('en-US', { month: 'short' });
+        const fullLabel = Number.isNaN(labelDate.getTime())
+          ? key
+          : labelDate.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
 
         return `
-          <div class="bar-group" title="${escapeHtml(label)}: Income ${formatCurrency(income)} · Expenses ${formatCurrency(expense)}">
+          <div class="bar-group" tabindex="0" data-label="${escapeHtml(fullLabel)}" data-income="${income}" data-expense="${expense}" aria-label="${escapeHtml(fullLabel)}: Income ${formatCurrency(income)}, Expenses ${formatCurrency(expense)}">
             <div class="bar income" style="height:${incH}%"></div>
             <div class="bar expense" style="height:${expH}%"></div>
             <span class="bar-label">${escapeHtml(label)}</span>
           </div>
         `;
       }).join('');
+    }
+
+    if (!barGroups._tooltipBound) {
+      barGroups._tooltipBound = true;
+      const showTooltip = (group) => {
+        const tip = $('chartTooltip');
+        const plot = barGroups.closest('.chart-plot');
+        if (!tip || !plot || !group || !group.dataset.label) return;
+        const inc = Number(group.dataset.income) || 0;
+        const exp = Number(group.dataset.expense) || 0;
+        const palette = getActiveChartPalette();
+        tip.innerHTML = `
+          <strong>${escapeHtml(group.dataset.label)}</strong>
+          <div class="chart-tooltip-row"><span><i style="background:${escapeHtml(palette.inflow)}"></i>Income</span><b>${escapeHtml(formatCurrency(inc))}</b></div>
+          <div class="chart-tooltip-row"><span><i style="background:${escapeHtml(palette.outflow)}"></i>Expenses</span><b>${escapeHtml(formatCurrency(exp))}</b></div>
+        `;
+        tip.classList.remove('hidden');
+        tip.setAttribute('aria-hidden', 'false');
+        const plotRect = plot.getBoundingClientRect();
+        const grpRect = group.getBoundingClientRect();
+        const tipHalf = (tip.offsetWidth || 120) / 2;
+        const rawLeft = grpRect.left - plotRect.left + grpRect.width / 2;
+        const clampedLeft = Math.max(tipHalf + 2, Math.min(plotRect.width - tipHalf - 2, rawLeft));
+        tip.style.left = `${clampedLeft}px`;
+        tip.style.top = '0px';
+      };
+      const hideTooltip = () => {
+        const tip = $('chartTooltip');
+        if (!tip) return;
+        tip.classList.add('hidden');
+        tip.setAttribute('aria-hidden', 'true');
+      };
+      barGroups.addEventListener('pointerover', (e) => {
+        const group = e.target.closest('.bar-group[data-label]');
+        if (group) showTooltip(group);
+      });
+      barGroups.addEventListener('pointerout', (e) => {
+        if (!e.relatedTarget || !barGroups.contains(e.relatedTarget) || !e.relatedTarget.closest?.('.bar-group[data-label]')) {
+          hideTooltip();
+        }
+      });
+      barGroups.addEventListener('focusin', (e) => {
+        const group = e.target.closest('.bar-group[data-label]');
+        if (group) showTooltip(group);
+      });
+      barGroups.addEventListener('focusout', (e) => {
+        if (!e.relatedTarget || !barGroups.contains(e.relatedTarget)) {
+          hideTooltip();
+        }
+      });
     }
   }
 
@@ -1088,42 +1503,79 @@ function renderBarChart(scopedTxns) {
 }
 
 function renderDonutChart(scopedTxns) {
-  const targetId = state.selectedAccountId === 'all' ? null : Number(state.selectedAccountId);
+  const targetId = state.selectedAccountId === 'all' ? null : String(state.selectedAccountId);
   const byCategory = new Map();
   let totalSpent = 0;
 
   for (const tx of scopedTxns) {
     const isOutflow = tx.type === 'EXPENSE' ||
-      (tx.type === 'TRANSFER' && targetId !== null && Number(tx.accountId) === targetId);
+      (tx.type === 'TRANSFER' && targetId !== null && String(tx.accountId) === targetId);
     if (!isOutflow) continue;
 
     const cat = tx.category || 'Other';
     const amt = Number(tx.amount) || 0;
-    byCategory.set(cat, (byCategory.get(cat) || 0) + amt);
+    const prev = byCategory.get(cat);
+    if (prev) {
+      prev.val += amt;
+    } else {
+      byCategory.set(cat, { cat, catId: tx.categoryId ? String(tx.categoryId) : null, val: amt });
+    }
     totalSpent += amt;
   }
 
-  const entries = Array.from(byCategory.entries()).sort((a, b) => b[1] - a[1]);
+  const rankMap = new Map();
+  sortCategories(state.categories).forEach((c, idx) => {
+    rankMap.set(String(c.id), idx);
+  });
+
+  const sortedEntries = Array.from(byCategory.values()).sort((a, b) => {
+    if (b.val !== a.val) return b.val - a.val;
+    const ra = a.catId && rankMap.has(a.catId) ? rankMap.get(a.catId) : Number.MAX_SAFE_INTEGER;
+    const rb = b.catId && rankMap.has(b.catId) ? rankMap.get(b.catId) : Number.MAX_SAFE_INTEGER;
+    return ra - rb;
+  });
   const donut = $('donutChart');
   const legend = $('categoryLegend');
   $('donutTotal').textContent = formatCompactCurrency(totalSpent);
 
-  if (entries.length === 0 || totalSpent <= 0) {
+  if (sortedEntries.length === 0 || totalSpent <= 0) {
     if (donut) donut.style.background = 'var(--panel2)';
     if (legend) legend.innerHTML = '<div class="category-item"><span>No expenses yet</span></div>';
     return;
   }
 
+  // Prefer exact categoryId match; fall back to expense-type category name match
+  // so income categories with shared names (e.g. "Other") never override expense colors.
+  const colorById = new Map();
+  const colorByExpenseName = new Map();
+  for (const c of state.categories) {
+    if (!c?.color) continue;
+    colorById.set(String(c.id), c.color);
+    const label = `${c.icon ? c.icon + ' ' : ''}${c.name}`.trim();
+    const isExpense = String(c.type || 'expense').toLowerCase() !== 'income';
+    if (isExpense || !colorByExpenseName.has(label)) {
+      colorByExpenseName.set(label, c.color);
+    }
+  }
+
+  let displayEntries = sortedEntries;
+  if (sortedEntries.length > 6) {
+    const head = sortedEntries.slice(0, 5);
+    const tailVal = sortedEntries.slice(5).reduce((sum, item) => sum + item.val, 0);
+    displayEntries = [...head, { cat: 'Other', catId: null, val: tailVal, isTail: true }];
+  }
+
+  const themeSlices = getActiveChartPalette().slices;
+
   let accPct = 0;
-  const customColorMap = new Map(
-    state.customCategories.map((c) => [`${c.emoji ? c.emoji + ' ' : ''}${c.name}`.trim(), c.color])
-  );
-  const segments = entries.slice(0, 6).map(([cat, val], idx) => {
-    const pct = (val / totalSpent) * 100;
+  const segments = displayEntries.map((item, idx) => {
+    const isLast = idx === displayEntries.length - 1;
+    const pct = (item.val / totalSpent) * 100;
     const start = accPct;
-    accPct += pct;
-    const color = sanitizeColor(customColorMap.get(cat), DONUT_COLORS[idx % DONUT_COLORS.length]);
-    return { cat, val, pct, color, stop: `${color} ${start.toFixed(1)}% ${accPct.toFixed(1)}%` };
+    const end = isLast ? 100 : accPct + pct;
+    accPct = end;
+    const color = sanitizeColor(themeSlices[idx % themeSlices.length], DONUT_COLORS[idx % DONUT_COLORS.length]);
+    return { cat: item.cat, val: item.val, pct, color, stop: `${color} ${start.toFixed(2)}% ${end.toFixed(2)}%` };
   });
 
   if (donut) {
@@ -1133,8 +1585,8 @@ function renderDonutChart(scopedTxns) {
   if (legend) {
     legend.innerHTML = segments.map((s) => `
       <div class="category-item">
-        <span class="category-color" style="background:${s.color}"></span>
-        <span>${escapeHtml(s.cat)}</span>
+        <span class="category-color" style="background-color:${escapeHtml(s.color)}"></span>
+        <span title="${escapeHtml(s.cat)}">${escapeHtml(s.cat)}</span>
         <strong>${Math.round(s.pct)}%</strong>
       </div>
     `).join('');
@@ -1150,7 +1602,7 @@ function updateHistoryWalletFilterLabel(accounts = getEffectiveAccounts()) {
     return;
   }
   if (selected.length === 1) {
-    const match = accounts.find((a) => Number(a.id) === Number(selected[0]));
+    const match = accounts.find((a) => String(a.id) === String(selected[0]));
     labelEl.textContent = match ? match.name : '1 Wallet';
     return;
   }
@@ -1160,7 +1612,7 @@ function updateHistoryWalletFilterLabel(accounts = getEffectiveAccounts()) {
 function renderHistoryWalletPopover(accounts = getEffectiveAccounts()) {
   const popover = $('history-wallet-popover');
   if (!popover) return;
-  const selectedSet = new Set(state.historyWalletIds.map(Number));
+  const selectedSet = new Set(state.historyWalletIds.map(String));
   const allSelected = selectedSet.size === 0 || (accounts.length > 0 && selectedSet.size >= accounts.length);
 
   const allOptionHtml = `
@@ -1171,11 +1623,11 @@ function renderHistoryWalletPopover(accounts = getEffectiveAccounts()) {
   `;
 
   const walletOptionsHtml = accounts.map((acc) => {
-    const idNum = Number(acc.id);
-    const checked = !allSelected && selectedSet.has(idNum);
+    const idStr = String(acc.id);
+    const checked = !allSelected && selectedSet.has(idStr);
     return `
       <label class="history-wallet-option">
-        <input type="checkbox" data-wallet-filter="${idNum}" ${checked ? 'checked' : ''} />
+        <input type="checkbox" data-wallet-filter="${escapeHtml(idStr)}" ${checked ? 'checked' : ''} />
         <span class="history-wallet-dot" style="background:${sanitizeColor(acc.color)}"></span>
         <span>${escapeHtml(acc.name)}</span>
       </label>
@@ -1220,12 +1672,12 @@ function getFilteredHistoryTransactions(scopedTxnsInput) {
   const scopedTxns = scopedTxnsInput || getScopedTransactions(getEffectiveTransactions());
   const query = ($('searchInput')?.value || '').trim().toLowerCase();
   const typeFilter = $('typeFilter')?.value || 'all';
-  const selectedWalletIds = state.historyWalletIds.map(Number);
+  const selectedWalletIds = state.historyWalletIds.map(String);
 
   const filtered = scopedTxns.filter((tx) => {
     if (selectedWalletIds.length > 0) {
-      const fromMatch = selectedWalletIds.includes(Number(tx.accountId));
-      const toMatch = tx.toAccountId != null && selectedWalletIds.includes(Number(tx.toAccountId));
+      const fromMatch = selectedWalletIds.includes(String(tx.accountId));
+      const toMatch = tx.toAccountId != null && selectedWalletIds.includes(String(tx.toAccountId));
       if (!fromMatch && !toMatch) return false;
     }
     if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
@@ -1393,21 +1845,191 @@ function handleKeypadInput(key) {
 }
 
 // Transaction Modal
+const CATEGORY_ORDER_KEY = 'yoriko_category_order';
+
+const CURATED_CATEGORY_COLORS = [
+  '#D92B2B',
+  '#10B981',
+  '#3B82F6',
+  '#F59E0B',
+  '#8B5CF6',
+  '#EC4899',
+  '#14B8A6',
+  '#64748B'
+];
+
+function isOtherCategory(cat) {
+  return String(cat?.name || '').trim().toLowerCase() === 'other';
+}
+
+function readCategoryOrderMap() {
+  const parsed = readObjectJson(CATEGORY_ORDER_KEY);
+  return parsed || {};
+}
+
+function writeCategoryOrderMap(orderMap) {
+  writeJson(CATEGORY_ORDER_KEY, orderMap);
+}
+
+function getCategorySortOrder(cat, orderMap) {
+  const idStr = String(cat?.id || '');
+  if (typeof cat?.sort_order === 'number' && Number.isFinite(cat.sort_order)) {
+    return cat.sort_order;
+  }
+  const saved = orderMap[idStr];
+  if (typeof saved === 'number' && Number.isFinite(saved)) {
+    return saved;
+  }
+  return null;
+}
+
+/**
+ * Shared category sorter used everywhere categories render:
+ * - Any category named "Other" (case-insensitive trimmed) ALWAYS sorts last.
+ * - Remaining categories sort by saved numeric sort_order, falling back to alphabetical.
+ */
+function sortCategories(list) {
+  if (!Array.isArray(list)) return [];
+  const orderMap = readCategoryOrderMap();
+  return [...list].sort((a, b) => {
+    const aOther = isOtherCategory(a) ? 1 : 0;
+    const bOther = isOtherCategory(b) ? 1 : 0;
+    if (aOther !== bOther) return aOther - bOther;
+
+    const aOrder = getCategorySortOrder(a, orderMap);
+    const bOrder = getCategorySortOrder(b, orderMap);
+    if (aOrder !== null && bOrder !== null && aOrder !== bOrder) {
+      return aOrder - bOrder;
+    }
+    if (aOrder !== null && bOrder === null) return -1;
+    if (aOrder === null && bOrder !== null) return 1;
+
+    const cmp = String(a?.name || '').localeCompare(String(b?.name || ''), undefined, { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    const aType = String(a?.type || 'expense').toLowerCase() === 'income' ? 1 : 0;
+    const bType = String(b?.type || 'expense').toLowerCase() === 'income' ? 1 : 0;
+    return aType - bType;
+  });
+}
+
+let catOrderSyncWarned = false;
+
+async function persistCategoryOrder(orderedList) {
+  const sorted = sortCategories(
+    orderedList.map((cat, idx) => ({
+      ...cat,
+      sort_order: isOtherCategory(cat) ? 999999 : idx
+    }))
+  );
+
+  // Normalize sequential indices for non-"Other" items
+  const orderMap = readCategoryOrderMap();
+  let seq = 0;
+  const updates = [];
+  for (const cat of sorted) {
+    const nextOrder = isOtherCategory(cat) ? 999999 : seq++;
+    orderMap[String(cat.id)] = nextOrder;
+    updates.push({ id: cat.id, sort_order: nextOrder });
+  }
+  writeCategoryOrderMap(orderMap);
+
+  // Apply immediately in memory for instant UI feedback
+  state.categories = state.categories.map((cat) => {
+    const idStr = String(cat.id);
+    if (Object.prototype.hasOwnProperty.call(orderMap, idStr)) {
+      return { ...cat, sort_order: orderMap[idStr] };
+    }
+    return cat;
+  });
+
+  renderCategoryModalList();
+  const currentTxType = $('transactionType')?.value;
+  if (currentTxType === 'EXPENSE' || currentTxType === 'INCOME') {
+    populateCategorySelect(currentTxType, $('transactionCategory')?.value || null);
+  }
+  renderDonutChart(getScopedTransactions(getEffectiveTransactions()));
+
+  // Best-effort remote sync to Supabase public.categories (safely ignores missing sort_order column)
+  if (!isSupabaseConfigured || !navigator.onLine || catOrderSyncWarned) return;
+  const userId = getCurrentUserId();
+  if (!userId) return;
+
+  try {
+    for (const u of updates) {
+      const { error } = await supabase
+        .from('categories')
+        .update({ sort_order: u.sort_order })
+        .eq('id', u.id)
+        .eq('user_id', userId);
+      if (error) {
+        const code = String(error.code || '');
+        const msg = String(error.message || '').toLowerCase();
+        if (code === '42703' || code === 'PGRST204' || msg.includes('sort_order')) {
+          catOrderSyncWarned = true;
+          return;
+        }
+        return;
+      }
+    }
+  } catch {
+    // Offline or schema mismatch — local order remains safely persisted
+  }
+}
+
+function moveCategoryInOrder(categoryId, direction) {
+  const sorted = sortCategories(state.categories);
+  const movable = sorted.filter((c) => !isOtherCategory(c));
+  const pinned = sorted.filter((c) => isOtherCategory(c));
+  const idx = movable.findIndex((c) => String(c.id) === String(categoryId));
+  if (idx < 0) return;
+  const nextIdx = idx + direction;
+  if (nextIdx < 0 || nextIdx >= movable.length) return;
+  const [moved] = movable.splice(idx, 1);
+  movable.splice(nextIdx, 0, moved);
+  triggerHaptic(8);
+  void persistCategoryOrder([...movable, ...pinned]);
+}
+
+function reorderCategoryRelative(draggedId, targetId, placeAfter) {
+  if (!draggedId || !targetId || String(draggedId) === String(targetId)) return;
+  const sorted = sortCategories(state.categories);
+  const movable = sorted.filter((c) => !isOtherCategory(c));
+  const pinned = sorted.filter((c) => isOtherCategory(c));
+  const fromIdx = movable.findIndex((c) => String(c.id) === String(draggedId));
+  if (fromIdx < 0) return;
+  const [moved] = movable.splice(fromIdx, 1);
+  let toIdx = movable.findIndex((c) => String(c.id) === String(targetId));
+  if (toIdx < 0) return;
+  if (placeAfter) toIdx += 1;
+  movable.splice(toIdx, 0, moved);
+  triggerHaptic(10);
+  void persistCategoryOrder([...movable, ...pinned]);
+}
+
+function getCategoriesForType(type) {
+  const lower = String(type || 'expense').toLowerCase() === 'income' ? 'income' : 'expense';
+  return sortCategories(state.categories.filter((c) => String(c.type || 'expense').toLowerCase() === lower));
+}
+
 function getMergedCategories(type) {
-  const defaults = type === 'INCOME' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
-  const custom = state.customCategories
-    .filter((c) => c.type === type)
-    .map((c) => (c.emoji ? `${c.emoji} ${c.name}` : c.name));
-  return [...custom, ...defaults];
+  return getCategoriesForType(type).map((c) => (c.icon ? `${c.icon} ${c.name}` : c.name));
 }
 
 function populateCategorySelect(type, selectValue = null) {
   const select = $('transactionCategory');
   if (!select) return;
-  const list = getMergedCategories(type);
-  select.innerHTML = list.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
-  if (selectValue && list.includes(selectValue)) {
-    select.value = selectValue;
+  const list = getCategoriesForType(type);
+  select.innerHTML = list
+    .map((c) => {
+      const label = c.icon ? `${c.icon} ${c.name}` : c.name;
+      return `<option value="${escapeHtml(c.id)}">${escapeHtml(label)}</option>`;
+    })
+    .join('');
+  if (selectValue) {
+    const matchById = list.find((c) => String(c.id) === String(selectValue));
+    const matchByLabel = list.find((c) => `${c.icon ? c.icon + ' ' : ''}${c.name}`.trim() === String(selectValue).trim());
+    if (matchById) select.value = String(matchById.id);
+    else if (matchByLabel) select.value = String(matchByLabel.id);
   }
 }
 
@@ -1419,10 +2041,10 @@ function renderTxWalletStrip(stripEl, accounts, selectedId) {
   }
 
   stripEl.innerHTML = accounts.map((a) => {
-    const isActive = Number(selectedId) === Number(a.id);
+    const isActive = String(selectedId) === String(a.id);
     const color = sanitizeColor(a.color, '#30d158');
     return `
-      <button type="button" class="tx-wallet-chip ${isActive ? 'active' : ''}" data-tx-wallet-id="${a.id}" role="radio" aria-checked="${isActive}" style="--chip-color:${color}">
+      <button type="button" class="tx-wallet-chip ${isActive ? 'active' : ''}" data-tx-wallet-id="${escapeHtml(a.id)}" role="radio" aria-checked="${isActive}" style="--chip-color:${color}">
         <span class="tx-wallet-chip-dot"></span>
         <span class="tx-wallet-chip-copy">
           <strong>${escapeHtml(a.name)}</strong>
@@ -1446,29 +2068,29 @@ function populateTransactionAccounts(preselectAccountId) {
   const srcStrip = $('tx-account-strip');
   if (!srcInput || !srcStrip) return;
 
-  const selectedId = (preselectAccountId && accounts.some((a) => a.id === Number(preselectAccountId)))
-    ? Number(preselectAccountId)
-    : (accounts[0]?.id ?? '');
+  const selectedId = (preselectAccountId && accounts.some((a) => String(a.id) === String(preselectAccountId)))
+    ? String(preselectAccountId)
+    : (accounts[0]?.id ? String(accounts[0].id) : '');
 
-  srcInput.value = selectedId ? String(selectedId) : '';
+  srcInput.value = selectedId;
   renderTxWalletStrip(srcStrip, accounts, selectedId);
   populateDestinationAccounts();
 }
 
 function populateDestinationAccounts() {
   const accounts = getEffectiveAccounts();
-  const srcId = Number($('tx-account')?.value);
+  const srcId = String($('tx-account')?.value || '');
   const dstInput = $('tx-to-account');
   const dstStrip = $('tx-to-account-strip');
   if (!dstInput || !dstStrip) return;
 
-  const others = accounts.filter((a) => a.id !== srcId);
-  const currentDst = Number(dstInput.value);
-  const selectedDst = (currentDst && others.some((a) => a.id === currentDst))
+  const others = accounts.filter((a) => String(a.id) !== srcId);
+  const currentDst = String(dstInput.value || '');
+  const selectedDst = (currentDst && others.some((a) => String(a.id) === currentDst))
     ? currentDst
-    : (others[0]?.id ?? '');
+    : (others[0]?.id ? String(others[0].id) : '');
 
-  dstInput.value = selectedDst ? String(selectedDst) : '';
+  dstInput.value = selectedDst;
   renderTxWalletStrip(dstStrip, others, selectedDst);
 }
 
@@ -1625,7 +2247,7 @@ function openTransactionModal() {
 
   const defaultAccountId =
     (state.selectedAccountId !== 'all' ? state.selectedAccountId : null) ||
-    state.user?.lastUsedAccountId ||
+    state.lastUsedWalletId ||
     accounts[0]?.id;
 
   populateTransactionAccounts(defaultAccountId);
@@ -1645,16 +2267,23 @@ async function handleTransactionSubmit(event) {
   const errEl = $('formError');
   errEl.classList.add('hidden');
 
+  const userId = getCurrentUserId();
+  if (!userId) {
+    errEl.textContent = 'Please sign in again.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+
   const type = $('transactionType').value;
-  const accountId = Number($('tx-account').value);
-  const toAccountId = type === 'TRANSFER' ? Number($('tx-to-account').value) : null;
+  const txTypeLower = String(type || 'EXPENSE').toLowerCase();
+  const walletId = $('tx-account').value || null;
+  const toWalletId = type === 'TRANSFER' ? ($('tx-to-account').value || null) : null;
   const amount = Number($('transactionAmount').value || state.keypadValue);
   const date = $('transactionDate').value;
-  const category = type === 'TRANSFER' ? 'Transfer' : $('transactionCategory').value;
+  const categoryId = type === 'TRANSFER' ? null : ($('transactionCategory').value || null);
   const rawDescription = $('transactionTitle').value.trim();
-  const description = rawDescription || category || 'Transaction';
 
-  if (!accountId || !Number.isFinite(amount) || amount <= 0 || !date) {
+  if (!walletId || !Number.isFinite(amount) || amount <= 0 || !date) {
     errEl.textContent = 'Please tap the amount to enter a value greater than 0.';
     errEl.classList.remove('hidden');
     toggleKeypad(true);
@@ -1662,12 +2291,12 @@ async function handleTransactionSubmit(event) {
   }
 
   if (type === 'TRANSFER') {
-    if (!toAccountId) {
+    if (!toWalletId) {
       errEl.textContent = 'Create another wallet first to make a transfer.';
       errEl.classList.remove('hidden');
       return;
     }
-    if (toAccountId === accountId) {
+    if (String(toWalletId) === String(walletId)) {
       errEl.textContent = 'Source and destination wallets must be different.';
       errEl.classList.remove('hidden');
       return;
@@ -1679,39 +2308,35 @@ async function handleTransactionSubmit(event) {
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Saving...');
 
   try {
-    const newTxn = {
-      accountId,
-      toAccountId,
+    await saveLocalAndQueue('transactions', {
+      id: newId(),
+      user_id: userId,
+      wallet_id: walletId,
+      to_wallet_id: toWalletId,
+      category_id: categoryId,
+      type: txTypeLower,
       amount,
-      description,
-      type,
-      category,
-      date,
-      clientTxnId: generateClientTxnId()
-    };
+      description: rawDescription || null,
+      occurred_at: toOccurredAtIso(date)
+    });
 
-    state.pendingTxns.unshift(newTxn);
-    deduplicatePendingQueue();
-
-    if (state.user) {
-      state.user.lastUsedAccountId = accountId;
-      writeJson(STORAGE_KEYS.user, state.user);
-    }
-
+    state.lastUsedWalletId = walletId;
     state.visibleTxLimit = 15;
     closeTransactionModal();
+    await refreshFromDexie();
     renderAll();
     requestAnimationFrame(() => {
       $('transactions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
 
     if (navigator.onLine) {
-      await syncAndRefresh();
-      showToast('Transaction saved & synced');
+      showToast('Transaction saved · syncing...');
     } else {
-      updateSyncBadge();
       showToast('Saved offline · will sync when online');
     }
+  } catch (err) {
+    errEl.textContent = err?.message || 'Could not save transaction.';
+    errEl.classList.remove('hidden');
   } finally {
     state.isSavingTransaction = false;
     setButtonBusy(submitBtn, false, '', 'Save transaction <span>→</span>');
@@ -1768,21 +2393,22 @@ function closeDeleteTxModal() {
 }
 
 function openDeleteDebtModal(id) {
-  const debt = state.debts.find((d) => Number(d.id) === Number(id));
+  const debt = state.debts.find((d) => String(d.id) === String(id));
   if (!debt) return;
   triggerHaptic(8);
   state.pendingDeleteDebtId = debt.id;
   state.pendingDeleteTx = null;
 
-  const label = debt.type === 'LENT' ? 'Lent to' : 'Borrowed from';
+  const isLent = String(debt.direction || 'lent').toLowerCase() !== 'borrowed' && String(debt.direction || '').toLowerCase() !== 'i_owe';
+  const label = isLent ? 'Lent to' : 'Borrowed from';
   $('delete-tx-summary').innerHTML = `
     <div class="delete-tx-summary-left">
-      <strong>${escapeHtml(label)} ${escapeHtml(debt.personName)}</strong>
-      <span>${escapeHtml(debt.note || (debt.settled ? 'Settled' : 'Active IOU'))}</span>
+      <strong>${escapeHtml(label)} ${escapeHtml(debt.person_name)}</strong>
+      <span>${escapeHtml(debt.note || (debt.is_settled ? 'Settled' : 'Active IOU'))}</span>
     </div>
     <div class="delete-tx-summary-right">
       <strong>${formatCurrency(debt.amount)}</strong>
-      <span>${escapeHtml(debt.dueDate ? `Due ${formatDate(debt.dueDate)}` : 'IOU')}</span>
+      <span>${escapeHtml(debt.due_date ? `Due ${formatDate(getIsoDatePart(debt.due_date))}` : 'IOU')}</span>
     </div>
   `;
   $('delete-tx-error').classList.add('hidden');
@@ -1791,29 +2417,24 @@ function openDeleteDebtModal(id) {
 }
 
 async function confirmDeleteTx() {
+  const userId = getCurrentUserId();
   if (state.pendingDeleteDebtId) {
     if (state.isDeletingDebt) return;
     triggerHaptic(10);
     const errEl = $('delete-tx-error');
     errEl.classList.add('hidden');
-    if (!navigator.onLine) {
-      errEl.textContent = 'Connect to the internet to delete an IOU.';
-      errEl.classList.remove('hidden');
-      return;
-    }
     const id = state.pendingDeleteDebtId;
     const confirmBtn = $('confirm-delete-tx');
     state.isDeletingDebt = true;
     setButtonBusy(confirmBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Deleting...');
     try {
-      await apiRequest(`/api/debts/${id}`, { method: 'DELETE' });
-      state.debts = state.debts.filter((d) => Number(d.id) !== Number(id));
-      writeJson(STORAGE_KEYS.debts, state.debts);
+      await softDeleteAndQueue('debts', id, userId);
       closeDeleteTxModal();
+      await refreshFromDexie();
       renderDebtsSummaryAndView();
-      showToast('IOU deleted');
+      showToast(navigator.onLine ? 'IOU deleted' : 'IOU deleted offline · will sync');
     } catch (err) {
-      errEl.textContent = err.message || 'Failed to delete IOU.';
+      errEl.textContent = err?.message || 'Failed to delete IOU.';
       errEl.classList.remove('hidden');
     } finally {
       state.isDeletingDebt = false;
@@ -1828,33 +2449,17 @@ async function confirmDeleteTx() {
   const errEl = $('delete-tx-error');
   errEl.classList.add('hidden');
 
-  if (tx.isPending) {
-    state.pendingTxns = state.pendingTxns.filter((t) => t.clientTxnId !== tx.id);
-    writeJson(STORAGE_KEYS.pendingTxns, state.pendingTxns);
-    closeDeleteTxModal();
-    renderAll();
-    showToast('Pending transaction removed');
-    return;
-  }
-
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to delete a synced transaction.';
-    errEl.classList.remove('hidden');
-    return;
-  }
-
   const confirmBtn = $('confirm-delete-tx');
   state.isDeletingTransaction = true;
   setButtonBusy(confirmBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Deleting...');
   try {
-    await apiRequest(`/api/transactions/${tx.id}`, { method: 'DELETE' });
-    state.transactions = state.transactions.filter((t) => String(t.id) !== String(tx.id));
-    writeJson(STORAGE_KEYS.transactions, state.transactions);
+    await softDeleteAndQueue('transactions', tx.id, userId);
     closeDeleteTxModal();
-    await syncAndRefresh();
-    showToast('Transaction deleted');
+    await refreshFromDexie();
+    renderAll();
+    showToast(navigator.onLine ? 'Transaction deleted' : 'Deleted offline · will sync');
   } catch (err) {
-    errEl.textContent = err.message || 'Failed to delete transaction.';
+    errEl.textContent = err?.message || 'Failed to delete transaction.';
     errEl.classList.remove('hidden');
   } finally {
     state.isDeletingTransaction = false;
@@ -1886,7 +2491,7 @@ function setWalletModalTab(tab, focusInput = false) {
   }
 }
 
-function openWalletModal(editWalletId = null, defaultType = 'WALLET') {
+function openWalletModal(editWalletId = null, defaultType = 'cash') {
   resetWalletForm(defaultType);
   renderWalletModalList();
   if (editWalletId) {
@@ -1898,7 +2503,7 @@ function openWalletModal(editWalletId = null, defaultType = 'WALLET') {
 }
 
 function closeWalletModal() {
-  closeColorPopover();
+  walletColorPicker?.closePopover();
   resetWalletForm();
   setWalletModalTab('form');
   closeModalElement('wallet-modal');
@@ -1917,6 +2522,7 @@ function setWalletFieldAmount(field, raw) {
       btn.textContent = formatKeypadDisplay(raw || '0');
       btn.classList.remove('is-muted');
     }
+    updateWalletPreview();
   } else {
     state.walletThresholdRaw = raw;
     const numeric = raw === '' || raw === '.' ? '' : raw;
@@ -1971,7 +2577,24 @@ function handleWalletKeypadInput(key) {
   setWalletFieldAmount(field, next);
 }
 
-function resetWalletForm(defaultType = 'WALLET') {
+function updateWalletPreview() {
+  const chip = $('wallet-live-preview');
+  if (!chip) return;
+  const name = $('wallet-name')?.value.trim() || 'Wallet preview';
+  const type = String($('wallet-type')?.value || 'cash').toUpperCase();
+  const rawBal = $('wallet-initial-balance')?.value || '0';
+  const color = sanitizeColor($('wallet-color')?.value, '#10B981');
+
+  chip.style.setProperty('--w-color', color);
+  const nameEl = $('wallet-preview-name');
+  const typeEl = $('wallet-preview-type');
+  const balEl = $('wallet-preview-bal');
+  if (nameEl) nameEl.textContent = name;
+  if (typeEl) typeEl.textContent = type;
+  if (balEl) balEl.textContent = formatKeypadDisplay(rawBal);
+}
+
+function resetWalletForm(defaultType = 'cash') {
   const idEl = $('wallet-id');
   const titleEl = $('wallet-form-title');
   const formTab = $('wallet-tab-form');
@@ -1985,12 +2608,13 @@ function resetWalletForm(defaultType = 'WALLET') {
   if (formTab) formTab.textContent = 'Add New Wallet';
   if (resetBtn) resetBtn.classList.add('hidden');
   if (nameEl) nameEl.value = '';
-  if (typeEl) typeEl.value = defaultType || 'WALLET';
+  if (typeEl) typeEl.value = (defaultType || 'cash').toLowerCase();
   if (errEl) errEl.classList.add('hidden');
   setWalletFieldAmount('initial', '0');
   setWalletFieldAmount('threshold', '');
   closeWalletKeypad();
-  selectWalletColor('#34d399');
+  walletColorPicker?.closePopover();
+  selectWalletColor('#10B981');
 }
 
 function getContrastText(hexColor) {
@@ -2004,28 +2628,18 @@ function getContrastText(hexColor) {
 }
 
 function selectWalletColor(color) {
-  const safe = sanitizeColor(color, '#34d399');
+  const safe = sanitizeColor(color, '#10B981').toUpperCase();
   const colorEl = $('wallet-color');
-  const customBtn = $('wallet-custom-color-btn');
   if (colorEl) colorEl.value = safe;
 
-  let matchedPreset = false;
-  document.querySelectorAll('#wallet-color-picker .wallet-color-swatch').forEach((btn) => {
-    const isMatch = (btn.dataset.color || '').toLowerCase() === safe.toLowerCase();
-    btn.classList.toggle('active', isMatch);
-    if (isMatch) matchedPreset = true;
-  });
-
-  if (customBtn) {
-    customBtn.classList.toggle('active', !matchedPreset);
-    customBtn.style.setProperty('--custom-fill', safe);
-  }
+  walletColorPicker?.setColor(safe, true);
 
   const walletModal = $('wallet-modal');
   if (walletModal) {
     walletModal.style.setProperty('--wallet-preview-color', safe);
     walletModal.style.setProperty('--wallet-preview-contrast', getContrastText(safe));
   }
+  updateWalletPreview();
 }
 
 function renderWalletModalList() {
@@ -2046,18 +2660,18 @@ function renderWalletModalList() {
     <div class="wallet-list-item" style="--wallet-accent:${sanitizeColor(acc.color, '#30d158')}">
       <div class="wallet-list-info">
         <strong>${escapeHtml(acc.name)}</strong>
-        <span>${escapeHtml(acc.type)} · ${formatCurrency(acc.currentBalance)}</span>
+        <span>${escapeHtml(String(acc.type || 'cash').toUpperCase())} · ${formatCurrency(acc.currentBalance)}</span>
       </div>
       <div class="wallet-list-actions">
-        <button type="button" class="profile-action-btn" data-edit-wallet="${acc.id}">Edit</button>
-        <button type="button" class="profile-action-btn danger" data-delete-wallet="${acc.id}">Delete</button>
+        <button type="button" class="profile-action-btn" data-edit-wallet="${escapeHtml(acc.id)}">Edit</button>
+        <button type="button" class="profile-action-btn danger" data-delete-wallet="${escapeHtml(acc.id)}">Delete</button>
       </div>
     </div>
   `).join('');
 }
 
 function startEditWallet(id) {
-  const acc = state.accounts.find((a) => a.id === Number(id));
+  const acc = state.accounts.find((a) => String(a.id) === String(id));
   if (!acc) return;
 
   $('wallet-id').value = String(acc.id);
@@ -2066,9 +2680,9 @@ function startEditWallet(id) {
   if (formTab) formTab.textContent = 'Edit Wallet';
   $('wallet-reset-btn').classList.remove('hidden');
   $('wallet-name').value = acc.name;
-  $('wallet-type').value = acc.type || 'WALLET';
-  setWalletFieldAmount('initial', acc.initialBalance != null ? String(acc.initialBalance) : '0');
-  setWalletFieldAmount('threshold', acc.lowBalanceThreshold != null ? String(acc.lowBalanceThreshold) : '');
+  $('wallet-type').value = String(acc.type || 'cash').toLowerCase();
+  setWalletFieldAmount('initial', acc.initial_balance != null ? String(acc.initial_balance) : '0');
+  setWalletFieldAmount('threshold', '');
   closeWalletKeypad();
   selectWalletColor(acc.color || '#34d399');
   setWalletModalTab('form', true);
@@ -2081,19 +2695,18 @@ async function handleWalletSubmit(event) {
   const errEl = $('wallet-form-error');
   errEl.classList.add('hidden');
 
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to create or edit wallets.';
+  const userId = getCurrentUserId();
+  if (!userId) {
+    errEl.textContent = 'Please sign in again.';
     errEl.classList.remove('hidden');
     return;
   }
 
-  const editId = $('wallet-id').value;
+  const editId = $('wallet-id').value || null;
   const name = $('wallet-name').value.trim();
-  const type = $('wallet-type').value;
+  const type = String($('wallet-type').value || 'cash').toLowerCase();
   const color = sanitizeColor($('wallet-color').value, '#34d399');
   const initialBalance = Number($('wallet-initial-balance').value || 0);
-  const thresholdRaw = $('wallet-threshold').value;
-  const lowBalanceThreshold = thresholdRaw !== '' ? Number(thresholdRaw) : null;
 
   if (!name) {
     errEl.textContent = 'Wallet name is required.';
@@ -2105,40 +2718,32 @@ async function handleWalletSubmit(event) {
   state.isSavingWallet = true;
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Saving...');
 
-  const payload = {
-    name,
-    type,
-    color,
-    icon: type.toLowerCase(),
-    initialBalance,
-    lowBalanceThreshold
-  };
-
   try {
-    let createdAccount = null;
-    if (editId) {
-      await apiRequest(`/api/accounts/${editId}`, {
-        method: 'PUT',
-        body: JSON.stringify(payload)
-      });
-      showToast('Wallet updated');
-    } else {
-      createdAccount = await apiRequest('/api/accounts', {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      });
-      showToast('Wallet created');
-    }
+    const existing = editId ? state.accounts.find((a) => String(a.id) === String(editId)) : null;
+    const saved = await saveLocalAndQueue('wallets', {
+      ...(existing || {}),
+      id: existing ? existing.id : newId(),
+      user_id: userId,
+      name,
+      type: type || 'cash',
+      color,
+      icon: type || 'cash',
+      initial_balance: initialBalance,
+      is_archived: existing ? Boolean(existing.is_archived) : false,
+      deleted_at: null
+    });
 
+    showToast(editId ? 'Wallet updated' : 'Wallet created');
     resetWalletForm();
-    await syncAndRefresh();
+    await refreshFromDexie();
+    renderAll();
     renderWalletModalList();
     setWalletModalTab('list');
-    if (createdAccount?.id) {
-      requestAnimationFrame(() => scrollWalletCardIntoView(createdAccount.id));
+    if (!editId && saved?.id) {
+      requestAnimationFrame(() => scrollWalletCardIntoView(saved.id));
     }
   } catch (err) {
-    errEl.textContent = err.message || 'Could not save wallet.';
+    errEl.textContent = err?.message || 'Could not save wallet.';
     errEl.classList.remove('hidden');
   } finally {
     state.isSavingWallet = false;
@@ -2147,7 +2752,7 @@ async function handleWalletSubmit(event) {
 }
 
 function openDeleteWalletModal(id) {
-  const acc = state.accounts.find((a) => a.id === Number(id));
+  const acc = state.accounts.find((a) => String(a.id) === String(id));
   if (!acc) return;
   triggerHaptic(8);
   state.pendingDeleteWalletId = acc.id;
@@ -2161,14 +2766,18 @@ function openDeleteWalletModal(id) {
 }
 
 function openDeleteCategoryModal(id) {
-  const cat = state.customCategories.find((c) => c.id === id);
+  const cat = state.categories.find((c) => String(c.id) === String(id));
   if (!cat) return;
+  if (isOtherCategory(cat)) {
+    showToast('"Other" is a fallback category and stays pinned at the end.');
+    return;
+  }
   triggerHaptic(8);
   state.pendingDeleteCategoryId = cat.id;
   state.pendingDeleteWalletId = null;
   const modal = $('delete-wallet-modal');
   modal.querySelector('.eyebrow').textContent = 'DELETE CATEGORY';
-  const label = cat.emoji ? `${cat.emoji} ${cat.name}` : cat.name;
+  const label = cat.icon ? `${cat.icon} ${cat.name}` : cat.name;
   $('delete-wallet-message').textContent = `Delete '${label}'? This action cannot be undone.`;
   $('confirm-delete-wallet').textContent = 'Delete Category';
   $('delete-wallet-error').classList.add('hidden');
@@ -2182,18 +2791,20 @@ function closeDeleteWalletModal() {
 }
 
 async function confirmDeleteWallet() {
+  const userId = getCurrentUserId();
   if (state.pendingDeleteCategoryId) {
     triggerHaptic(10);
     const id = state.pendingDeleteCategoryId;
-    state.customCategories = state.customCategories.filter((c) => c.id !== id);
-    writeJson(STORAGE_KEYS.customCategories, state.customCategories);
+    await softDeleteAndQueue('categories', id, userId);
     closeDeleteWalletModal();
+    await refreshFromDexie();
+    renderAll();
     renderCategoryModalList();
     const currentType = $('transactionType')?.value;
     if (currentType === 'EXPENSE' || currentType === 'INCOME') {
       populateCategorySelect(currentType);
     }
-    showToast('Custom category deleted');
+    showToast('Category deleted');
     return;
   }
 
@@ -2202,30 +2813,25 @@ async function confirmDeleteWallet() {
   const errEl = $('delete-wallet-error');
   errEl.classList.add('hidden');
 
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to delete a wallet.';
-    errEl.classList.remove('hidden');
-    return;
-  }
-
   const id = state.pendingDeleteWalletId;
   const confirmBtn = $('confirm-delete-wallet');
   state.isDeletingWallet = true;
   setButtonBusy(confirmBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Deleting...');
   try {
-    await apiRequest(`/api/accounts/${id}`, { method: 'DELETE' });
-    if (Number(state.selectedAccountId) === Number(id)) {
+    await softDeleteAndQueue('wallets', id, userId);
+    if (String(state.selectedAccountId) === String(id)) {
       state.selectedAccountId = 'all';
     }
     if ($('wallet-id').value === String(id)) {
       resetWalletForm();
     }
     closeDeleteWalletModal();
-    await syncAndRefresh();
+    await refreshFromDexie();
+    renderAll();
     renderWalletModalList();
     showToast('Wallet deleted');
   } catch (err) {
-    errEl.textContent = err.message || 'Could not delete wallet.';
+    errEl.textContent = err?.message || 'Could not delete wallet.';
     errEl.classList.remove('hidden');
   } finally {
     state.isDeletingWallet = false;
@@ -2285,137 +2891,11 @@ function selectCategoryEmoji(emoji) {
   toggleEmojiPopover(false);
 }
 
-function selectCategoryColor(color) {
-  const safe = sanitizeColor(color, '#30d158');
-  const colorInput = $('category-color');
-  const customBtn = $('category-custom-color-btn');
-  if (colorInput) colorInput.value = safe;
-
-  let matchedPreset = false;
-  document.querySelectorAll('.category-color-swatch').forEach((btn) => {
-    const isMatch = (btn.dataset.catColor || '').toLowerCase() === safe.toLowerCase();
-    btn.classList.toggle('active', isMatch);
-    if (isMatch) matchedPreset = true;
-  });
-
-  if (customBtn) {
-    customBtn.classList.toggle('active', !matchedPreset);
-    customBtn.style.setProperty('--custom-fill', safe);
-  }
-  updateCategoryPreview();
-}
-
-// Shared Custom Dark-Mode 2D Spectrum Color Popover
-function hsvToHex(h, s, v) {
-  const c = v * s;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = v - c;
-  let r1 = 0; let g1 = 0; let b1 = 0;
-  if (h < 60) { r1 = c; g1 = x; }
-  else if (h < 120) { r1 = x; g1 = c; }
-  else if (h < 180) { g1 = c; b1 = x; }
-  else if (h < 240) { g1 = x; b1 = c; }
-  else if (h < 300) { r1 = x; b1 = c; }
-  else { r1 = c; b1 = x; }
-  const toHex = (n) => Math.round((n + m) * 255).toString(16).padStart(2, '0');
-  return `#${toHex(r1)}${toHex(g1)}${toHex(b1)}`;
-}
-
-function hexToHsv(hex) {
-  const norm = normalizeHexColor(hex) || '#30d158';
-  const r = parseInt(norm.slice(1, 3), 16) / 255;
-  const g = parseInt(norm.slice(3, 5), 16) / 255;
-  const b = parseInt(norm.slice(5, 7), 16) / 255;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const d = max - min;
-  let h = 0;
-  if (d !== 0) {
-    if (max === r) h = ((g - b) / d) % 6;
-    else if (max === g) h = (b - r) / d + 2;
-    else h = (r - g) / d + 4;
-    h = Math.round(h * 60);
-    if (h < 0) h += 360;
-  }
-  const s = max === 0 ? 0 : d / max;
-  const v = max;
-  return { h, s, v };
-}
-
-function syncSpectrumVisuals(updateHexInput = true) {
-  const { h, s, v } = state.colorHsv;
-  const hex = hsvToHex(h, s, v);
-  const pureHue = hsvToHex(h, 1, 1);
-
-  const box = $('color-spectrum-box');
-  const handle = $('color-spectrum-handle');
-  const slider = $('color-hue-slider');
-  const previewDot = $('color-popover-preview');
-  const hexLabel = $('color-popover-hex-label');
-  const hexInput = $('color-popover-hex');
-
-  if (box) box.style.setProperty('--spec-hue', pureHue);
-  if (handle) {
-    handle.style.left = `${(s * 100).toFixed(1)}%`;
-    handle.style.top = `${((1 - v) * 100).toFixed(1)}%`;
-  }
-  if (slider) slider.value = String(Math.round(h));
-  if (previewDot) previewDot.style.background = hex;
-  if (hexLabel) hexLabel.textContent = hex;
-  if (updateHexInput && hexInput) hexInput.value = hex;
-
-  if (state.colorPickerTarget === 'wallet') {
-    selectWalletColor(hex);
-  } else if (state.colorPickerTarget === 'category') {
-    selectCategoryColor(hex);
-  }
-}
-
-function openColorPopover(target, triggerBtn) {
-  const popover = $('shared-color-popover');
-  if (!popover || !triggerBtn) return;
-
-  const isSame = state.colorPickerTarget === target && !popover.classList.contains('hidden');
-  if (isSame) {
-    closeColorPopover();
-    return;
-  }
-
-  state.colorPickerTarget = target;
-  const currentHex = target === 'wallet'
-    ? ($('wallet-color')?.value || '#34d399')
-    : ($('category-color')?.value || '#30d158');
-
-  state.colorHsv = hexToHsv(currentHex);
-
-  popover.classList.remove('hidden');
-  syncSpectrumVisuals(true);
-
-  const rect = triggerBtn.getBoundingClientRect();
-  const popW = 256;
-  const popH = popover.offsetHeight || 295;
-
-  let left = rect.left - popW + rect.width;
-  if (left < 12) left = 12;
-  if (left + popW > window.innerWidth - 12) left = window.innerWidth - popW - 12;
-
-  let top = rect.top - popH - 10;
-  if (top < 12) top = Math.min(window.innerHeight - popH - 12, rect.bottom + 10);
-
-  popover.style.left = `${Math.round(left)}px`;
-  popover.style.top = `${Math.round(top)}px`;
-
-  $('wallet-custom-color-btn')?.setAttribute('aria-expanded', String(target === 'wallet'));
-  $('category-custom-color-btn')?.setAttribute('aria-expanded', String(target === 'category'));
-}
-
-function closeColorPopover() {
-  const popover = $('shared-color-popover');
-  if (popover) popover.classList.add('hidden');
-  state.colorPickerTarget = null;
-  $('wallet-custom-color-btn')?.setAttribute('aria-expanded', 'false');
-  $('category-custom-color-btn')?.setAttribute('aria-expanded', 'false');
-}
+// Reusable 8-swatch + inline HSL/HEX Custom Color Picker controller
+let walletColorPicker = null;
+let categoryColorPicker = null;
+const activeColorPickers = [];
+let colorPickerUid = 0;
 
 function normalizeHexColor(raw) {
   let val = (raw || '').trim();
@@ -2427,27 +2907,314 @@ function normalizeHexColor(raw) {
   return /^#[0-9a-fA-F]{6}$/.test(val) ? val.toLowerCase() : null;
 }
 
-function applyColorToTarget(hex) {
-  const normalized = normalizeHexColor(hex);
-  if (!normalized) return false;
-  if (state.colorPickerTarget === 'wallet') {
-    selectWalletColor(normalized);
-  } else if (state.colorPickerTarget === 'category') {
-    selectCategoryColor(normalized);
+function hexToHsl(hex) {
+  const norm = normalizeHexColor(hex) || '#d92b2b';
+  const r = parseInt(norm.slice(1, 3), 16) / 255;
+  const g = parseInt(norm.slice(3, 5), 16) / 255;
+  const b = parseInt(norm.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  let h = 0;
+  const l = (max + min) / 2;
+  let s = 0;
+  if (d !== 0) {
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      case b: h = (r - g) / d + 4; break;
+    }
+    h *= 60;
   }
-  closeColorPopover();
-  return true;
+  return {
+    h: Math.round(h) % 360,
+    s: Math.round(Math.max(20, Math.min(100, s * 100))),
+    l: Math.round(Math.max(25, Math.min(75, l * 100)))
+  };
+}
+
+function hslToHex(h, s, l) {
+  const sn = Math.max(20, Math.min(100, Number(s) || 0)) / 100;
+  const ln = Math.max(25, Math.min(75, Number(l) || 0)) / 100;
+  const hn = ((Number(h) || 0) % 360 + 360) % 360;
+  const a = sn * Math.min(ln, 1 - ln);
+  const f = (n) => {
+    const k = (n + hn / 30) % 12;
+    const color = ln - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    return Math.round(255 * color).toString(16).padStart(2, '0');
+  };
+  return `#${f(0)}${f(8)}${f(4)}`.toUpperCase();
+}
+
+function isLightHexColor(hex) {
+  const norm = normalizeHexColor(hex);
+  if (!norm) return false;
+  const r = parseInt(norm.slice(1, 3), 16);
+  const g = parseInt(norm.slice(3, 5), 16);
+  const b = parseInt(norm.slice(5, 7), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 > 168;
+}
+
+const SWATCH_NAMES = {
+  '#D92B2B': 'Crimson',
+  '#10B981': 'Emerald',
+  '#3B82F6': 'Sky',
+  '#F59E0B': 'Amber',
+  '#8B5CF6': 'Violet',
+  '#EC4899': 'Rose',
+  '#14B8A6': 'Teal',
+  '#64748B': 'Slate'
+};
+
+function initColorPicker(containerEl, options = {}) {
+  if (!containerEl) return null;
+  const uid = ++colorPickerUid;
+  const {
+    value = '#D92B2B',
+    label = 'Color',
+    onChange = null,
+    onOpen = null
+  } = options;
+
+  let currentColor = sanitizeColor(value, '#D92B2B').toUpperCase();
+  const hsl = hexToHsl(currentColor);
+  const popId = `yoriko-cp-pop-${uid}`;
+
+  containerEl.classList.add('category-color-picker-wrap');
+  containerEl.innerHTML = `
+    <div class="cat-swatch-grid" role="radiogroup" aria-label="${escapeHtml(label)}">
+      ${CURATED_CATEGORY_COLORS.map((hex) => `
+        <button type="button" class="category-color-swatch ${isLightHexColor(hex) ? 'is-light-swatch' : ''}" data-cp-swatch="${hex}" style="--swatch:${hex}" role="radio" aria-checked="false" aria-label="${SWATCH_NAMES[hex] || hex}" title="${SWATCH_NAMES[hex] || hex}">
+          <svg class="swatch-check" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        </button>
+      `).join('')}
+      <button type="button" class="cat-custom-color-trigger" data-cp-trigger aria-expanded="false" aria-controls="${popId}" aria-label="Custom color" title="Custom color">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>
+        </svg>
+      </button>
+    </div>
+    <div class="cat-color-popover hidden" id="${popId}" role="dialog" aria-label="Custom ${escapeHtml(label.toLowerCase())}">
+      <div class="cat-color-popover-head">
+        <span class="cat-color-popover-title">Custom color</span>
+        <button type="button" class="cat-color-close-btn" data-cp-close aria-label="Close color picker">×</button>
+      </div>
+      <div class="cat-slider-group">
+        <label class="cat-slider-label" for="cp-hue-${uid}"><span>Hue</span><b data-cp-hue-val>0°</b></label>
+        <input type="range" class="cat-hsl-slider cat-hue-slider" id="cp-hue-${uid}" data-cp-hue min="0" max="360" step="1" value="${hsl.h}">
+      </div>
+      <div class="cat-slider-group">
+        <label class="cat-slider-label" for="cp-sat-${uid}"><span>Saturation</span><b data-cp-sat-val>68%</b></label>
+        <input type="range" class="cat-hsl-slider" id="cp-sat-${uid}" data-cp-sat min="20" max="100" step="1" value="${hsl.s}">
+      </div>
+      <div class="cat-slider-group">
+        <label class="cat-slider-label" for="cp-light-${uid}"><span>Lightness</span><b data-cp-light-val>51%</b></label>
+        <input type="range" class="cat-hsl-slider" id="cp-light-${uid}" data-cp-light min="25" max="75" step="1" value="${hsl.l}">
+      </div>
+      <div class="cat-hex-row">
+        <span class="cat-hex-chip" data-cp-chip aria-hidden="true"></span>
+        <input type="text" class="form-input cat-hex-input" data-cp-hex value="${currentColor}" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Hex color code" placeholder="#D92B2B">
+        <button type="button" class="secondary-button compact-btn cat-apply-btn" data-cp-apply>Apply</button>
+      </div>
+    </div>
+  `;
+
+  const triggerBtn = containerEl.querySelector('[data-cp-trigger]');
+  const popover = containerEl.querySelector(`#${popId}`);
+  const hueEl = containerEl.querySelector('[data-cp-hue]');
+  const satEl = containerEl.querySelector('[data-cp-sat]');
+  const lightEl = containerEl.querySelector('[data-cp-light]');
+  const hueVal = containerEl.querySelector('[data-cp-hue-val]');
+  const satVal = containerEl.querySelector('[data-cp-sat-val]');
+  const lightVal = containerEl.querySelector('[data-cp-light-val]');
+  const chipEl = containerEl.querySelector('[data-cp-chip]');
+  const hexInput = containerEl.querySelector('[data-cp-hex]');
+  const closeBtn = containerEl.querySelector('[data-cp-close]');
+  const applyBtn = containerEl.querySelector('[data-cp-apply]');
+  const swatchBtns = Array.from(containerEl.querySelectorAll('[data-cp-swatch]'));
+
+  const syncUi = (colorHex) => {
+    const safe = sanitizeColor(colorHex, '#D92B2B').toUpperCase();
+    currentColor = safe;
+    let matchedPreset = false;
+    for (const btn of swatchBtns) {
+      const isMatch = (btn.dataset.cpSwatch || '').toUpperCase() === safe;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-checked', String(isMatch));
+      if (isMatch) matchedPreset = true;
+    }
+    if (triggerBtn) {
+      triggerBtn.classList.toggle('active', !matchedPreset);
+      triggerBtn.style.setProperty('--custom-fill', safe);
+      triggerBtn.style.setProperty('--custom-contrast', isLightHexColor(safe) ? '#111827' : '#ffffff');
+    }
+  };
+
+  const syncSliders = (updateHexInput = true, emitChange = true) => {
+    const hex = hslToHex(hsl.h, hsl.s, hsl.l);
+    if (hueEl) hueEl.value = String(hsl.h);
+    if (satEl) {
+      satEl.value = String(hsl.s);
+      satEl.style.setProperty('--slider-track', `linear-gradient(to right, ${hslToHex(hsl.h, 20, hsl.l)}, ${hslToHex(hsl.h, 100, hsl.l)})`);
+    }
+    if (lightEl) {
+      lightEl.value = String(hsl.l);
+      lightEl.style.setProperty('--slider-track', `linear-gradient(to right, ${hslToHex(hsl.h, hsl.s, 25)}, ${hslToHex(hsl.h, hsl.s, 50)}, ${hslToHex(hsl.h, hsl.s, 75)})`);
+    }
+    if (hueVal) hueVal.textContent = `${hsl.h}°`;
+    if (satVal) satVal.textContent = `${hsl.s}%`;
+    if (lightVal) lightVal.textContent = `${hsl.l}%`;
+    if (chipEl) chipEl.style.background = hex;
+    if (updateHexInput && hexInput) {
+      hexInput.value = hex;
+      hexInput.classList.remove('is-invalid');
+    }
+    syncUi(hex);
+    if (emitChange && typeof onChange === 'function') onChange(hex);
+  };
+
+  const positionPopover = () => {
+    if (!popover || popover.classList.contains('hidden')) return;
+    popover.classList.remove('open-below', 'align-left');
+    const wrapRect = containerEl.getBoundingClientRect();
+    const popH = popover.offsetHeight || 228;
+    const popW = popover.offsetWidth || 264;
+    if (wrapRect.top < popH + 16 && window.innerHeight - wrapRect.bottom > popH) {
+      popover.classList.add('open-below');
+    }
+    if (wrapRect.right - popW < 12) {
+      popover.classList.add('align-left');
+    }
+  };
+
+  const closePopover = () => {
+    if (!popover) return;
+    popover.classList.add('hidden');
+    triggerBtn?.setAttribute('aria-expanded', 'false');
+  };
+
+  const openPopover = () => {
+    activeColorPickers.forEach((p) => { if (p !== instance) p.closePopover(); });
+    if (typeof onOpen === 'function') onOpen();
+    const parsed = hexToHsl(currentColor);
+    hsl.h = parsed.h;
+    hsl.s = parsed.s;
+    hsl.l = parsed.l;
+    popover.classList.remove('hidden');
+    triggerBtn?.setAttribute('aria-expanded', 'true');
+    syncSliders(true, false);
+    requestAnimationFrame(positionPopover);
+  };
+
+  containerEl.addEventListener('click', (e) => {
+    const sw = e.target.closest('[data-cp-swatch]');
+    if (sw) {
+      triggerHaptic(8);
+      const picked = sw.dataset.cpSwatch.toUpperCase();
+      syncUi(picked);
+      closePopover();
+      if (typeof onChange === 'function') onChange(picked);
+      return;
+    }
+    if (e.target.closest('[data-cp-trigger]')) {
+      e.stopPropagation();
+      triggerHaptic(8);
+      if (popover.classList.contains('hidden')) openPopover();
+      else closePopover();
+    }
+  });
+
+  closeBtn?.addEventListener('click', closePopover);
+  applyBtn?.addEventListener('click', () => {
+    const norm = normalizeHexColor(hexInput?.value);
+    if (norm) {
+      const parsed = hexToHsl(norm);
+      hsl.h = parsed.h;
+      hsl.s = parsed.s;
+      hsl.l = parsed.l;
+      syncSliders(true, true);
+      triggerHaptic(8);
+      closePopover();
+    } else if (hexInput) {
+      hexInput.classList.add('is-invalid');
+      hexInput.focus();
+    }
+  });
+
+  hueEl?.addEventListener('input', (e) => { hsl.h = Number(e.target.value) || 0; syncSliders(true, true); });
+  satEl?.addEventListener('input', (e) => { hsl.s = Number(e.target.value) || 68; syncSliders(true, true); });
+  lightEl?.addEventListener('input', (e) => { hsl.l = Number(e.target.value) || 51; syncSliders(true, true); });
+  hexInput?.addEventListener('input', (e) => {
+    const raw = e.target.value.trim();
+    const norm = normalizeHexColor(raw);
+    if (norm && /^#?[0-9a-fA-F]{6}$/.test(raw)) {
+      e.target.classList.remove('is-invalid');
+      const parsed = hexToHsl(norm);
+      hsl.h = parsed.h;
+      hsl.s = parsed.s;
+      hsl.l = parsed.l;
+      syncSliders(false, true);
+    } else {
+      e.target.classList.toggle('is-invalid', raw.length >= 6);
+    }
+  });
+  hexInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyBtn?.click();
+    }
+  });
+
+  const instance = {
+    containerEl,
+    triggerBtn,
+    setColor(hex, silent = false) {
+      const safe = sanitizeColor(hex, '#D92B2B').toUpperCase();
+      syncUi(safe);
+      if (!silent && typeof onChange === 'function') onChange(safe);
+    },
+    getColor() { return currentColor; },
+    isOpen() { return Boolean(popover && !popover.classList.contains('hidden')); },
+    closePopover
+  };
+
+  activeColorPickers.push(instance);
+  syncUi(currentColor);
+  return instance;
+}
+
+function selectCategoryColor(color) {
+  const safe = sanitizeColor(color, '#D92B2B').toUpperCase();
+  const colorInput = $('category-color');
+  if (colorInput) colorInput.value = safe;
+  categoryColorPicker?.setColor(safe, true);
+  updateCategoryPreview();
 }
 
 function updateCategoryPreview() {
   const pill = $('category-preview-pill');
+  const emojiEl = $('category-preview-emoji');
   const textEl = $('category-preview-text');
   if (!pill || !textEl) return;
   const emoji = $('category-emoji')?.value || '☕';
   const name = $('category-name')?.value.trim() || 'Preview';
-  const color = sanitizeColor($('category-color')?.value, '#30d158');
+  const color = sanitizeColor($('category-color')?.value, '#D92B2B');
   pill.style.setProperty('--cat-color', color);
-  textEl.textContent = `${emoji} ${name}`;
+  if (emojiEl) emojiEl.textContent = emoji;
+  textEl.textContent = name;
+}
+
+function updateCategoryListFades() {
+  const frame = $('category-list-frame');
+  const list = $('category-list');
+  if (!frame || !list) return;
+  const canScroll = list.scrollHeight > list.clientHeight + 2;
+  frame.classList.toggle('has-scroll-top', canScroll && list.scrollTop > 4);
+  frame.classList.toggle('has-scroll-bottom', canScroll && list.scrollTop + list.clientHeight < list.scrollHeight - 4);
 }
 
 function openCategoryModal(defaultType = 'EXPENSE') {
@@ -2455,17 +3222,18 @@ function openCategoryModal(defaultType = 'EXPENSE') {
   const typeEl = $('category-type');
   if (typeEl) typeEl.value = defaultType === 'INCOME' ? 'INCOME' : 'EXPENSE';
   selectCategoryEmoji('☕');
-  selectCategoryColor('#30d158');
-  closeColorPopover();
+  selectCategoryColor('#D92B2B');
+  categoryColorPicker?.closePopover();
   toggleEmojiPopover(false);
   $('category-form-error')?.classList.add('hidden');
   updateCategoryPreview();
   renderCategoryModalList();
   openModalElement('category-modal', 'category-name');
+  requestAnimationFrame(updateCategoryListFades);
 }
 
 function closeCategoryModal() {
-  closeColorPopover();
+  categoryColorPicker?.closePopover();
   toggleEmojiPopover(false);
   closeModalElement('category-modal');
 }
@@ -2474,22 +3242,69 @@ function renderCategoryModalList() {
   const container = $('category-list');
   if (!container) return;
 
-  if (state.customCategories.length === 0) {
-    container.innerHTML = '<p class="muted">No custom categories yet. Add one below.</p>';
+  const sorted = sortCategories(state.categories);
+  if (sorted.length === 0) {
+    container.innerHTML = '<p class="muted" style="font-size:12.5px;padding:8px 2px;">No categories yet. Add one below.</p>';
+    requestAnimationFrame(updateCategoryListFades);
     return;
   }
 
-  container.innerHTML = state.customCategories.map((cat) => `
-    <div class="wallet-list-item" style="--wallet-accent:${sanitizeColor(cat.color, '#30d158')}">
-      <div class="wallet-list-info">
-        <strong>${escapeHtml(cat.emoji || '☕')} ${escapeHtml(cat.name)}</strong>
-        <span>${escapeHtml(cat.type)}</span>
+  const movableCount = sorted.filter((c) => !isOtherCategory(c)).length;
+  let movableIdx = 0;
+
+  container.innerHTML = sorted.map((cat) => {
+    const color = sanitizeColor(cat.color, '#64748B');
+    const typeLower = String(cat.type || 'expense').toLowerCase() === 'income' ? 'income' : 'expense';
+    const typeLabel = typeLower === 'income' ? 'Income' : 'Expense';
+    const pinned = isOtherCategory(cat);
+    const isFirst = !pinned && movableIdx === 0;
+    const isLast = !pinned && movableIdx === movableCount - 1;
+    if (!pinned) movableIdx += 1;
+
+    return `
+      <div class="category-row ${pinned ? 'is-pinned-last' : ''}" role="listitem" data-cat-id="${escapeHtml(cat.id)}" ${pinned ? '' : 'draggable="true"'} style="--cat-color:${color}">
+        ${pinned
+          ? `<span class="category-lock-spacer" title="Always pinned last" aria-hidden="true">
+               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+             </span>`
+          : `<button type="button" class="category-drag-handle" data-drag-cat="${escapeHtml(cat.id)}" aria-label="Drag to reorder ${escapeHtml(cat.name)}" title="Drag to reorder">
+               <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                 <circle cx="5.5" cy="3" r="1.25"/><circle cx="10.5" cy="3" r="1.25"/>
+                 <circle cx="5.5" cy="8" r="1.25"/><circle cx="10.5" cy="8" r="1.25"/>
+                 <circle cx="5.5" cy="13" r="1.25"/><circle cx="10.5" cy="13" r="1.25"/>
+               </svg>
+             </button>`
+        }
+        <span class="category-icon-badge" aria-hidden="true">${escapeHtml(cat.icon || '📦')}</span>
+        <div class="category-row-info">
+          <strong class="category-row-name">${escapeHtml(cat.name)}</strong>
+          <div class="category-row-meta">
+            <span class="category-type-pill" data-type="${typeLower}">${typeLabel}</span>
+          </div>
+        </div>
+        ${pinned
+          ? `<span class="category-pinned-hint">Always last</span>`
+          : `<div class="category-row-actions">
+               <button type="button" class="category-move-btn" data-move-cat-up="${escapeHtml(cat.id)}" ${isFirst ? 'disabled' : ''} aria-label="Move ${escapeHtml(cat.name)} up" title="Move up">
+                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+               </button>
+               <button type="button" class="category-move-btn" data-move-cat-down="${escapeHtml(cat.id)}" ${isLast ? 'disabled' : ''} aria-label="Move ${escapeHtml(cat.name)} down" title="Move down">
+                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+               </button>
+               <button type="button" class="category-delete-btn" data-delete-category="${escapeHtml(cat.id)}" aria-label="Delete category ${escapeHtml(cat.name)}" title="Delete category">
+                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                   <path d="M3 6h18"/>
+                   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>
+                   <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                 </svg>
+               </button>
+             </div>`
+        }
       </div>
-      <div class="wallet-list-actions">
-        <button type="button" class="profile-action-btn danger" data-delete-category="${escapeHtml(cat.id)}">Delete</button>
-      </div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+
+  requestAnimationFrame(updateCategoryListFades);
 }
 
 async function handleCategorySubmit(event) {
@@ -2499,10 +3314,18 @@ async function handleCategorySubmit(event) {
   const errEl = $('category-form-error');
   errEl.classList.add('hidden');
 
+  const userId = getCurrentUserId();
+  if (!userId) {
+    errEl.textContent = 'Please sign in again.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+
   const name = $('category-name').value.trim();
-  const type = $('category-type').value;
-  const emoji = ($('category-emoji').value || '☕').trim();
-  const color = sanitizeColor($('category-color').value, '#30d158');
+  const typeUpper = $('category-type').value;
+  const typeLower = String(typeUpper || 'EXPENSE').toLowerCase() === 'income' ? 'income' : 'expense';
+  const icon = ($('category-emoji').value || '☕').trim();
+  const color = sanitizeColor($('category-color').value, '#D92B2B');
 
   if (!name) {
     errEl.textContent = 'Category name is required.';
@@ -2510,8 +3333,7 @@ async function handleCategorySubmit(event) {
     return;
   }
 
-  const label = emoji ? `${emoji} ${name}` : name;
-  const exists = getMergedCategories(type).some((c) => c.toLowerCase() === label.toLowerCase());
+  const exists = getCategoriesForType(typeLower).some((c) => c.name.toLowerCase() === name.toLowerCase());
   if (exists) {
     errEl.textContent = 'That category already exists.';
     errEl.classList.remove('hidden');
@@ -2523,23 +3345,34 @@ async function handleCategorySubmit(event) {
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Adding...');
 
   try {
-    state.customCategories.push({
-      id: generateClientTxnId(),
+    const saved = await saveLocalAndQueue('categories', {
+      id: newId(),
+      user_id: userId,
       name,
-      emoji,
-      type,
+      type: typeLower,
+      icon,
       color
     });
-    writeJson(STORAGE_KEYS.customCategories, state.customCategories);
 
+    // Place new category cleanly right before "Other" in saved sort order
+    const orderMap = readCategoryOrderMap();
+    const existingMovable = sortCategories(state.categories).filter((c) => !isOtherCategory(c));
+    orderMap[String(saved.id)] = isOtherCategory(saved) ? 999999 : existingMovable.length;
+    writeCategoryOrderMap(orderMap);
+
+    await refreshFromDexie();
     $('category-name').value = '';
+    categoryColorPicker?.closePopover();
     updateCategoryPreview();
     renderCategoryModalList();
 
-    if ($('transactionType').value === type) {
-      populateCategorySelect(type, label);
+    if ($('transactionType').value === typeUpper) {
+      populateCategorySelect(typeUpper, saved.id);
     }
-    showToast('Custom category added');
+    showToast('Category added');
+  } catch (err) {
+    errEl.textContent = err?.message || 'Could not add category.';
+    errEl.classList.remove('hidden');
   } finally {
     state.isSavingCategory = false;
     setButtonBusy(submitBtn, false, '', 'Add category <span>→</span>');
@@ -2555,11 +3388,11 @@ function getExportFilterSummary(stats) {
   let walletSummary = 'All Wallets';
   if (stats.selectedWalletIds.length > 0 && stats.selectedWalletIds.length < accounts.length) {
     const names = stats.selectedWalletIds
-      .map((id) => accounts.find((a) => Number(a.id) === Number(id))?.name)
+      .map((id) => accounts.find((a) => String(a.id) === String(id))?.name)
       .filter(Boolean);
     if (names.length) walletSummary = names.join(', ');
   } else if (state.selectedAccountId !== 'all') {
-    const activeAcc = accounts.find((a) => Number(a.id) === Number(state.selectedAccountId));
+    const activeAcc = accounts.find((a) => String(a.id) === String(state.selectedAccountId));
     if (activeAcc) walletSummary = activeAcc.name;
   }
   const typeLabel = stats.typeFilter === 'all' ? 'All types' : stats.typeFilter;
@@ -2650,7 +3483,7 @@ function exportTransactionsCsv() {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `moneta-transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+  link.download = `yoriko-transactions-${new Date().toISOString().slice(0, 10)}.csv`;
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -2668,12 +3501,6 @@ async function exportTransactionsPdf() {
     return;
   }
 
-  const jsPDFCtor = window.jspdf?.jsPDF;
-  if (!jsPDFCtor) {
-    showToast('PDF export library failed to load.');
-    return;
-  }
-
   const formatPdfAmount = (amt, prefix = '') => {
     const num = Number(amt) || 0;
     const formatted = new Intl.NumberFormat('en-IN', {
@@ -2687,11 +3514,11 @@ async function exportTransactionsPdf() {
   let walletSummary = 'All Wallets';
   if (selectedWalletIds.length > 0 && selectedWalletIds.length < accounts.length) {
     const names = selectedWalletIds
-      .map((id) => accounts.find((a) => Number(a.id) === Number(id))?.name)
+      .map((id) => accounts.find((a) => String(a.id) === String(id))?.name)
       .filter(Boolean);
     if (names.length) walletSummary = names.join(', ');
   } else if (state.selectedAccountId !== 'all') {
-    const activeAcc = accounts.find((a) => Number(a.id) === Number(state.selectedAccountId));
+    const activeAcc = accounts.find((a) => String(a.id) === String(state.selectedAccountId));
     if (activeAcc) walletSummary = activeAcc.name;
   }
 
@@ -2701,7 +3528,7 @@ async function exportTransactionsPdf() {
   ];
   if (query) filterParts.push(`Search: "${query}"`);
 
-  const doc = new jsPDFCtor({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 40;
 
@@ -2709,12 +3536,12 @@ async function exportTransactionsPdf() {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(15, 23, 42);
-  doc.text('Moneta - Transaction History Report', margin, 44);
+  doc.text('Yoriko - Transaction History Report', margin, 44);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
   doc.setTextColor(71, 85, 105);
-  const holder = state.user?.fullName || 'Moneta User';
+  const holder = getDisplayName();
   const generatedAt = new Date().toLocaleString('en-IN', {
     day: '2-digit',
     month: 'short',
@@ -2768,7 +3595,7 @@ async function exportTransactionsPdf() {
     ];
   });
 
-  doc.autoTable({
+  autoTable(doc, {
     startY: stripY + 58,
     margin: { left: margin, right: margin },
     head: [['Date', 'Type', 'Category', 'Wallet', 'Description', 'Amount']],
@@ -2798,7 +3625,7 @@ async function exportTransactionsPdf() {
     }
   });
 
-  const fileName = `Moneta_History_${new Date().toISOString().slice(0, 10)}.pdf`;
+  const fileName = `Yoriko_History_${new Date().toISOString().slice(0, 10)}.pdf`;
   const isNative = Boolean(window.Capacitor?.isNativePlatform?.());
   const Filesystem = window.Capacitor?.Plugins?.Filesystem;
   const Share = window.Capacitor?.Plugins?.Share;
@@ -2814,7 +3641,7 @@ async function exportTransactionsPdf() {
       });
       await Share.share({
         title: fileName,
-        text: 'Moneta Transaction History Report',
+        text: 'Yoriko Transaction History Report',
         url: writeRes.uri,
         dialogTitle: 'Save or Share PDF'
       });
@@ -2848,7 +3675,7 @@ function setActiveView(view) {
 
   $('nav-overview-link')?.classList.toggle('active', !isDebts);
   $('nav-debts-btn')?.classList.toggle('active', isDebts);
-  $('navbar-home-btn')?.classList.toggle('active', !isDebts);
+  updateMobileDockActive(isDebts ? 'ious' : 'overview');
   const pageTitle = $('pageTitle');
   if (pageTitle) pageTitle.textContent = isDebts ? 'Friends & IOUs' : 'Overview';
 
@@ -2857,17 +3684,37 @@ function setActiveView(view) {
   }
 }
 
+function updateMobileDockActive(tabKey) {
+  const dock = $('mobile-nav-dock');
+  if (!dock) return;
+  dock.querySelectorAll('.mob-nav-tab').forEach((btn) => {
+    const isActive = btn.dataset.mobileNav === tabKey;
+    btn.classList.toggle('active', isActive);
+    if (isActive) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
+  });
+}
+
 function renderDebtsSummaryAndView() {
   let totalReceive = 0;
   let totalPay = 0;
 
+  const isDebtLent = (d) => {
+    const dir = String(d.direction || 'lent').toLowerCase();
+    return dir !== 'borrowed' && dir !== 'i_owe';
+  };
+  const isDebtSettled = (d) => Boolean(d.is_settled);
+
   const friendNames = new Set();
   for (const d of state.debts) {
-    if (d.personName) friendNames.add(d.personName.trim());
-    if (d.settled) continue;
+    if (d.person_name) friendNames.add(d.person_name.trim());
+    if (isDebtSettled(d)) continue;
     const amt = Number(d.amount) || 0;
-    if (d.type === 'LENT') totalReceive += amt;
-    else if (d.type === 'BORROWED') totalPay += amt;
+    if (isDebtLent(d)) totalReceive += amt;
+    else totalPay += amt;
   }
 
   const net = totalReceive - totalPay;
@@ -2910,15 +3757,15 @@ function renderDebtsSummaryAndView() {
   if (ovFriends) {
     const activeByFriend = new Map();
     for (const d of state.debts) {
-      if (d.settled) continue;
-      const rawName = (d.personName || 'Friend').trim();
+      if (isDebtSettled(d)) continue;
+      const rawName = (d.person_name || 'Friend').trim();
       const key = rawName.toLowerCase();
       if (!activeByFriend.has(key)) {
         activeByFriend.set(key, { name: rawName, net: 0 });
       }
       const entry = activeByFriend.get(key);
       const amt = Number(d.amount) || 0;
-      entry.net += d.type === 'LENT' ? amt : -amt;
+      entry.net += isDebtLent(d) ? amt : -amt;
     }
     const topFriends = Array.from(activeByFriend.values())
       .filter((f) => Math.abs(f.net) >= 0.01)
@@ -2948,10 +3795,10 @@ function renderDebtsSummaryAndView() {
   if (!container) return;
 
   const filtered = state.debts.filter((d) => {
-    if (state.debtFilter === 'settled') return Boolean(d.settled);
-    if (d.settled) return false;
-    if (state.debtFilter === 'LENT') return d.type === 'LENT';
-    if (state.debtFilter === 'BORROWED') return d.type === 'BORROWED';
+    if (state.debtFilter === 'settled') return isDebtSettled(d);
+    if (isDebtSettled(d)) return false;
+    if (state.debtFilter === 'LENT') return isDebtLent(d);
+    if (state.debtFilter === 'BORROWED') return !isDebtLent(d);
     return true;
   });
 
@@ -2967,16 +3814,16 @@ function renderDebtsSummaryAndView() {
 
   const groups = new Map();
   for (const debt of filtered) {
-    const rawName = (debt.personName || 'Friend').trim();
+    const rawName = (debt.person_name || 'Friend').trim();
     const key = rawName.toLowerCase();
     if (!groups.has(key)) {
       groups.set(key, { name: rawName, entries: [], netActive: 0 });
     }
     const g = groups.get(key);
     g.entries.push(debt);
-    if (!debt.settled) {
+    if (!isDebtSettled(debt)) {
       const amt = Number(debt.amount) || 0;
-      g.netActive += debt.type === 'LENT' ? amt : -amt;
+      g.netActive += isDebtLent(debt) ? amt : -amt;
     }
   }
 
@@ -2999,13 +3846,13 @@ function renderDebtsSummaryAndView() {
         </div>
         <div class="friend-entries">
           ${group.entries.map((d) => {
-            const typeLower = (d.type || 'LENT').toLowerCase();
-            const typeLabel = d.type === 'LENT' ? 'LENT' : 'BORROWED';
+            const lent = isDebtLent(d);
+            const typeLower = lent ? 'lent' : 'borrowed';
+            const typeLabel = lent ? 'LENT' : 'BORROWED';
             const metaParts = [];
             if (d.note) metaParts.push(d.note);
-            if (d.accountName) metaParts.push(`via ${d.accountName}`);
-            if (d.settled && d.settledDate) metaParts.push(`Settled ${formatDate(d.settledDate)}`);
-            else if (d.dueDate) metaParts.push(`Due ${formatDate(d.dueDate)}`);
+            if (isDebtSettled(d) && d.settled_at) metaParts.push(`Settled ${formatDate(getIsoDatePart(d.settled_at))}`);
+            else if (d.due_date) metaParts.push(`Due ${formatDate(getIsoDatePart(d.due_date))}`);
 
             return `
               <div class="debt-entry-row">
@@ -3017,8 +3864,8 @@ function renderDebtsSummaryAndView() {
                   <span class="debt-entry-meta">${escapeHtml(metaParts.join(' · ') || 'No note')}</span>
                 </div>
                 <div class="debt-entry-actions">
-                  ${!d.settled ? `<button type="button" class="settle-btn" data-settle-debt="${d.id}">Settle</button>` : ''}
-                  <button type="button" class="row-menu" data-delete-debt="${d.id}" title="Delete IOU" aria-label="Delete IOU">×</button>
+                  ${!isDebtSettled(d) ? `<button type="button" class="settle-btn" data-settle-debt="${escapeHtml(d.id)}">Settle</button>` : ''}
+                  <button type="button" class="row-menu" data-delete-debt="${escapeHtml(d.id)}" title="Delete IOU" aria-label="Delete IOU">×</button>
                 </div>
               </div>
             `;
@@ -3224,17 +4071,18 @@ async function handleDebtSubmit(event) {
   const errEl = $('debt-form-error');
   errEl.classList.add('hidden');
 
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to save an IOU.';
+  const userId = getCurrentUserId();
+  if (!userId) {
+    errEl.textContent = 'Please sign in again.';
     errEl.classList.remove('hidden');
     return;
   }
 
   const personName = $('debt-person').value.trim();
   const type = $('debt-type').value;
+  const direction = type === 'BORROWED' ? 'borrowed' : 'lent';
   const amount = Number($('debt-amount').value || state.debtKeypadValue);
-  const accountRaw = $('debt-account').value;
-  const accountId = accountRaw ? Number(accountRaw) : null;
+  const walletId = $('debt-account').value || null;
   const note = $('debt-note').value.trim() || null;
   const dueDate = $('debt-due-date').value || null;
 
@@ -3254,15 +4102,38 @@ async function handleDebtSubmit(event) {
   state.isSavingDebt = true;
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Saving...');
   try {
-    await apiRequest('/api/debts', {
-      method: 'POST',
-      body: JSON.stringify({ personName, type, amount, accountId, note, dueDate })
+    await saveLocalAndQueue('debts', {
+      id: newId(),
+      user_id: userId,
+      person_name: personName,
+      direction,
+      amount,
+      note,
+      due_date: dueDate,
+      is_settled: false
     });
+
+    // If a wallet is selected, also create a matching transaction so wallet balance reflects it
+    if (walletId) {
+      await saveLocalAndQueue('transactions', {
+        id: newId(),
+        user_id: userId,
+        wallet_id: walletId,
+        to_wallet_id: null,
+        category_id: null,
+        type: direction === 'lent' ? 'expense' : 'income',
+        amount,
+        description: note || (direction === 'lent' ? `Lent to ${personName}` : `Borrowed from ${personName}`),
+        occurred_at: new Date().toISOString()
+      });
+    }
+
     closeDebtModal();
-    await syncAndRefresh();
-    showToast('IOU saved');
+    await refreshFromDexie();
+    renderAll();
+    showToast(navigator.onLine ? 'IOU saved' : 'IOU saved offline · will sync');
   } catch (err) {
-    errEl.textContent = err.message || 'Could not save IOU.';
+    errEl.textContent = err?.message || 'Could not save IOU.';
     errEl.classList.remove('hidden');
   } finally {
     state.isSavingDebt = false;
@@ -3271,20 +4142,21 @@ async function handleDebtSubmit(event) {
 }
 
 function openSettleDebtModal(id) {
-  const debt = state.debts.find((d) => Number(d.id) === Number(id));
+  const debt = state.debts.find((d) => String(d.id) === String(id));
   if (!debt) return;
   triggerHaptic(8);
   state.pendingSettleDebtId = debt.id;
 
-  const actionText = debt.type === 'LENT'
-    ? `Receiving repayment from ${debt.personName} (remaining ${formatCurrency(debt.amount)}).`
-    : `Paying back ${debt.personName} (remaining ${formatCurrency(debt.amount)}).`;
+  const isLent = String(debt.direction || 'lent').toLowerCase() !== 'borrowed' && String(debt.direction || '').toLowerCase() !== 'i_owe';
+  const actionText = isLent
+    ? `Receiving repayment from ${debt.person_name} (remaining ${formatCurrency(debt.amount)}).`
+    : `Paying back ${debt.person_name} (remaining ${formatCurrency(debt.amount)}).`;
   $('settle-debt-summary').textContent = actionText;
   $('settle-amount').value = Number(debt.amount).toFixed(2);
   $('settle-amount').max = Number(debt.amount).toFixed(2);
   $('settle-form-error').classList.add('hidden');
 
-  const defaultWallet = debt.accountId || state.user?.lastUsedAccountId || '';
+  const defaultWallet = state.lastUsedWalletId || '';
   renderOptionalWalletStrip($('settle-account-strip'), $('settle-account'), defaultWallet);
   openModalElement('settle-debt-modal', 'settle-amount');
 }
@@ -3301,38 +4173,66 @@ async function handleSettleDebtSubmit(event) {
   const errEl = $('settle-form-error');
   errEl.classList.add('hidden');
 
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to settle an IOU.';
+  const userId = getCurrentUserId();
+  const debt = state.debts.find((d) => String(d.id) === String(state.pendingSettleDebtId));
+  if (!debt || !userId) {
+    errEl.textContent = 'IOU not found.';
     errEl.classList.remove('hidden');
     return;
   }
 
-  const debt = state.debts.find((d) => Number(d.id) === Number(state.pendingSettleDebtId));
   const settleVal = Number($('settle-amount').value);
-  const accountRaw = $('settle-account').value;
-  const accountId = accountRaw ? Number(accountRaw) : null;
+  const walletId = $('settle-account').value || null;
+  const remaining = Number(debt.amount);
 
-  if (!Number.isFinite(settleVal) || settleVal <= 0 || (debt && settleVal > Number(debt.amount))) {
+  if (!Number.isFinite(settleVal) || settleVal <= 0 || settleVal > remaining) {
     errEl.textContent = 'Enter a valid amount up to the remaining balance.';
     errEl.classList.remove('hidden');
     return;
   }
 
-  const partialAmount = (debt && settleVal < Number(debt.amount)) ? settleVal : null;
+  const isPartial = settleVal < remaining - 0.004;
   const submitBtn = $('settle-submit-btn');
   state.isSettlingDebt = true;
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Settling...');
 
   try {
-    await apiRequest(`/api/debts/${state.pendingSettleDebtId}/settle`, {
-      method: 'POST',
-      body: JSON.stringify({ accountId, partialAmount })
-    });
+    const now = new Date().toISOString();
+    if (isPartial) {
+      await saveLocalAndQueue('debts', {
+        ...debt,
+        amount: Number((remaining - settleVal).toFixed(2))
+      });
+    } else {
+      await saveLocalAndQueue('debts', {
+        ...debt,
+        is_settled: true
+      });
+    }
+
+    if (walletId) {
+      const isLent = String(debt.direction || 'lent').toLowerCase() !== 'borrowed' && String(debt.direction || '').toLowerCase() !== 'i_owe';
+      await saveLocalAndQueue('transactions', {
+        id: newId(),
+        user_id: userId,
+        wallet_id: walletId,
+        to_wallet_id: null,
+        category_id: null,
+        type: isLent ? 'income' : 'expense',
+        amount: settleVal,
+        description: isLent
+          ? `Repayment from ${debt.person_name}`
+          : `Repayment to ${debt.person_name}`,
+        occurred_at: now
+      });
+    }
+
     closeSettleDebtModal();
-    await syncAndRefresh();
-    showToast(partialAmount ? 'Partial repayment recorded' : 'IOU settled');
+    await refreshFromDexie();
+    renderAll();
+    showToast(isPartial ? 'Partial repayment recorded' : 'IOU settled');
   } catch (err) {
-    errEl.textContent = err.message || 'Could not settle IOU.';
+    errEl.textContent = err?.message || 'Could not settle IOU.';
     errEl.classList.remove('hidden');
   } finally {
     state.isSettlingDebt = false;
@@ -3340,10 +4240,43 @@ async function handleSettleDebtSubmit(event) {
   }
 }
 
-// Profile Modal
+// Profile Modal & Unified Avatar Picker
+function renderPresetAvatarGrid() {
+  const grid = $('preset-avatar-grid');
+  if (!grid) return;
+  const active = state.pendingAvatar || '';
+  grid.innerHTML = PRESET_AVATARS.map((preset) => {
+    const isActive = active === preset.id;
+    return `<button type="button" class="preset-avatar-btn ${isActive ? 'active' : ''}" data-preset-avatar="${escapeHtml(preset.id)}" role="radio" aria-checked="${isActive}" aria-label="${escapeHtml(preset.label)}" title="${escapeHtml(preset.label)}">${preset.svg}</button>`;
+  }).join('');
+}
+
+function updateProfileAvatarPreview() {
+  const preview = $('profile-avatar-preview');
+  const nameVal = $('profile-name')?.value?.trim() || getDisplayName();
+  const active = state.pendingAvatar || '';
+  renderUserAvatar(preview, { avatar: active, name: nameVal });
+
+  const hasCustom = Boolean(active);
+  $('profile-avatar-remove')?.classList.toggle('hidden', !hasCustom);
+  $('profile-avatar-initials-btn')?.classList.toggle('active', !hasCustom);
+
+  document.querySelectorAll('#preset-avatar-grid .preset-avatar-btn').forEach((btn) => {
+    const isActive = btn.dataset.presetAvatar === active;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-checked', String(isActive));
+  });
+}
+
 function openProfileModal() {
-  $('profile-name').value = state.user?.fullName || '';
+  $('profile-name').value = getDisplayName();
+  state.pendingAvatar = state.avatar || '';
+  const fileInput = $('profile-avatar-file');
+  if (fileInput) fileInput.value = '';
   $('profile-form-error').classList.add('hidden');
+  renderPresetAvatarGrid();
+  updateProfileAvatarPreview();
+  syncThemeCardSelection(state.accent);
   openModalElement('profile-modal', 'profile-name');
 }
 
@@ -3358,34 +4291,64 @@ async function handleProfileSubmit(event) {
   const errEl = $('profile-form-error');
   errEl.classList.add('hidden');
 
+  const userId = getCurrentUserId();
   const fullName = $('profile-name').value.trim();
   if (!fullName) {
-    errEl.textContent = 'Full name is required.';
+    errEl.textContent = 'Display name is required.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  if (!userId) {
+    errEl.textContent = 'Please sign in again.';
     errEl.classList.remove('hidden');
     return;
   }
 
-  if (!navigator.onLine) {
-    errEl.textContent = 'Connect to the internet to update your profile.';
-    errEl.classList.remove('hidden');
-    return;
+  const nextAvatar = state.pendingAvatar || '';
+  // Instant local UI update & offline-first persistence (zero latency)
+  state.avatar = nextAvatar;
+  try {
+    if (nextAvatar) localStorage.setItem(STORAGE_KEYS.avatar, nextAvatar);
+    else localStorage.removeItem(STORAGE_KEYS.avatar);
+  } catch {
+    // Ignore storage quota errors
   }
+  renderProfileAndGreeting();
 
   const submitBtn = $('profile-form')?.querySelector('button[type="submit"]');
   state.isSavingProfile = true;
   setButtonBusy(submitBtn, true, '<span class="btn-spinner" aria-hidden="true"></span> Saving...');
   try {
-    const updated = await apiRequest('/api/users/me', {
-      method: 'PUT',
-      body: JSON.stringify({ fullName })
+    const updated = await saveLocalAndQueue('profiles', {
+      ...(state.profile || {}),
+      id: userId,
+      display_name: fullName,
+      currency: state.profile?.currency || 'INR',
+      theme_accent: normalizeThemeAccent(state.accent || state.profile?.theme_accent)
     });
-    state.user = updated;
-    writeJson(STORAGE_KEYS.user, updated);
+    state.profile = updated;
+
+    // Persist avatar_url + full_name + theme_accent to Supabase Auth metadata (and profiles if column exists)
+    if (navigator.onLine && supabase) {
+      await supabase.auth.updateUser({
+        data: { full_name: fullName, avatar_url: nextAvatar || null, theme_accent: state.accent }
+      }).catch(() => {});
+
+      try {
+        await supabase
+          .from('profiles')
+          .update({ avatar_url: nextAvatar || null })
+          .eq('id', userId);
+      } catch {
+        // Safely ignore if avatar_url column hasn't been added to public.profiles
+      }
+    }
+
     closeProfileModal();
     renderProfileAndGreeting();
     showToast('Profile updated');
   } catch (err) {
-    errEl.textContent = err.message || 'Could not update profile.';
+    errEl.textContent = err?.message || 'Could not update profile.';
     errEl.classList.remove('hidden');
   } finally {
     state.isSavingProfile = false;
@@ -3433,33 +4396,145 @@ function toggleSidebar(open) {
 
 // Event Listeners & Boot
 function bindEvents() {
+  // Landing page CTAs -> smooth transition into Auth screen
+  $('landing-nav-signin')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    showAuthView('', 'login', true);
+  });
+  $('landing-signin')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    showAuthView('', 'login', true);
+  });
+  $('landing-nav-open')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    showAuthView('', 'register', true);
+  });
+  $('landing-get-started')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    showAuthView('', 'register', true);
+  });
+  $('landing-launch-cta')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    showAuthView('', 'register', true);
+  });
+  $('auth-back-landing')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    if (!isNativePlatform()) showLandingView();
+  });
+
   $('auth-tab-login').addEventListener('click', () => setAuthMode('login'));
   $('auth-tab-register').addEventListener('click', () => setAuthMode('register'));
   $('auth-form').addEventListener('submit', handleAuthSubmit);
 
-  $('theme-toggle').addEventListener('click', () => {
+  $('auth-password-toggle')?.addEventListener('click', () => {
+    const input = $('auth-password');
+    const btn = $('auth-password-toggle');
+    if (!input || !btn) return;
+    triggerHaptic(6);
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    btn.setAttribute('aria-pressed', String(show));
+    btn.querySelector('.eye-show')?.classList.toggle('hidden', show);
+    btn.querySelector('.eye-hide')?.classList.toggle('hidden', !show);
+  });
+
+  $('sidebar-mode-switch')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.sidebar-mode-btn[data-mode-choice]');
+    if (!btn) return;
+    const nextTheme = btn.dataset.modeChoice === 'light' ? 'light' : 'dark';
+    if (nextTheme !== state.theme) {
+      persistThemePreference(nextTheme, state.accent);
+    }
+  });
+  $('landing-theme-toggle')?.addEventListener('click', () => {
+    const nextTheme = state.theme === 'dark' ? 'light' : 'dark';
+    persistThemePreference(nextTheme, state.accent);
+  });
+  $('auth-theme-toggle')?.addEventListener('click', () => {
     const nextTheme = state.theme === 'dark' ? 'light' : 'dark';
     persistThemePreference(nextTheme, state.accent);
   });
 
-  document.querySelectorAll('.accent-swatch').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      persistThemePreference(state.theme, btn.dataset.accentChoice);
-    });
+  $('profile-theme-grid')?.addEventListener('click', (e) => {
+    const card = e.target.closest('.theme-card[data-theme-choice]');
+    if (!card) return;
+    const nextAccent = normalizeThemeAccent(card.dataset.themeChoice);
+    persistThemePreference(state.theme, nextAccent);
   });
 
   $('edit-profile-btn').addEventListener('click', () => {
     toggleSidebar(false);
     openProfileModal();
   });
+  $('user-initials')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    if (window.innerWidth <= 767) toggleSidebar(false);
+    openProfileModal();
+  });
+  $('user-initials')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (window.innerWidth <= 767) toggleSidebar(false);
+      openProfileModal();
+    }
+  });
   $('close-profile-modal').addEventListener('click', closeProfileModal);
   $('cancel-profile-modal').addEventListener('click', closeProfileModal);
   $('profile-form').addEventListener('submit', handleProfileSubmit);
+  $('profile-name')?.addEventListener('input', () => {
+    if (!state.pendingAvatar) updateProfileAvatarPreview();
+  });
+  $('preset-avatar-grid')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-preset-avatar]');
+    if (!btn) return;
+    triggerHaptic(8);
+    state.pendingAvatar = btn.dataset.presetAvatar;
+    $('profile-form-error')?.classList.add('hidden');
+    updateProfileAvatarPreview();
+  });
+  $('profile-avatar-initials-btn')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    state.pendingAvatar = '';
+    $('profile-form-error')?.classList.add('hidden');
+    updateProfileAvatarPreview();
+  });
+  $('profile-avatar-remove')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    state.pendingAvatar = '';
+    const fileInput = $('profile-avatar-file');
+    if (fileInput) fileInput.value = '';
+    $('profile-form-error')?.classList.add('hidden');
+    updateProfileAvatarPreview();
+  });
+  $('profile-avatar-file')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const errEl = $('profile-form-error');
+    errEl?.classList.add('hidden');
+    try {
+      const dataUrl = await cropImageFileToDataUrl(file, 256);
+      state.pendingAvatar = dataUrl;
+      updateProfileAvatarPreview();
+      triggerHaptic(8);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err?.message || 'Could not process image.';
+        errEl.classList.remove('hidden');
+      }
+      e.target.value = '';
+    }
+  });
 
-  $('logout-btn').addEventListener('click', () => {
+  $('logout-btn').addEventListener('click', async () => {
     triggerHaptic(10);
     toggleSidebar(false);
-    clearSession();
+    try {
+      await signOut();
+    } catch {
+      // Proceed with local sign-out even if network is offline
+    }
+    await clearSession(true);
     showAuthView();
   });
 
@@ -3471,12 +4546,6 @@ function bindEvents() {
   $('sidebar-toggle').addEventListener('click', () => {
     triggerHaptic(8);
     toggleSidebar();
-  });
-  $('navbar-home-btn')?.addEventListener('click', () => {
-    triggerHaptic(8);
-    setActiveView('overview');
-    if (window.innerWidth <= 767) toggleSidebar(false);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   });
   $('sidebar-overlay').addEventListener('click', () => toggleSidebar(false));
   $('resync-btn')?.addEventListener('click', () => {
@@ -3500,12 +4569,226 @@ function bindEvents() {
     openCategoryModal();
   });
   $('export-pdf-btn')?.addEventListener('click', () => {
-    if (window.innerWidth <= 767) toggleSidebar(false);
+    triggerHaptic(8);
+    closeBackupModal();
     requestExport('pdf');
   });
   $('export-csv-btn')?.addEventListener('click', () => {
-    if (window.innerWidth <= 767) toggleSidebar(false);
+    triggerHaptic(8);
+    closeBackupModal();
     requestExport('csv');
+  });
+
+  // Backup & Restore Modal
+  const setBackupTab = (tab) => {
+    const isExport = tab === 'export';
+    const tabsEl = $('backup-tabs');
+    if (tabsEl) tabsEl.dataset.mode = isExport ? 'export' : 'import';
+    $('backup-tab-export')?.classList.toggle('active', isExport);
+    $('backup-tab-import')?.classList.toggle('active', !isExport);
+    $('backup-tab-export')?.setAttribute('aria-selected', String(isExport));
+    $('backup-tab-import')?.setAttribute('aria-selected', String(!isExport));
+    $('backup-panel-export')?.classList.toggle('hidden', !isExport);
+    $('backup-panel-import')?.classList.toggle('hidden', isExport);
+    triggerViewFade(isExport ? $('backup-panel-export') : $('backup-panel-import'));
+  };
+
+  const resetBackupImportUI = () => {
+    state.pendingBackupImport = null;
+    const input = $('backup-file-input');
+    if (input) input.value = '';
+    $('backup-dropzone')?.classList.remove('has-file', 'is-dragover');
+    if ($('backup-file-label')) $('backup-file-label').textContent = 'Choose a .json backup file';
+    if ($('backup-file-hint')) {
+      $('backup-file-hint').textContent = 'or drag & drop here';
+      $('backup-file-hint').classList.remove('hidden');
+    }
+    $('backup-preview')?.classList.add('hidden');
+    $('backup-import-error')?.classList.add('hidden');
+    $('backup-skipped-warn')?.classList.add('hidden');
+    const importBtn = $('backup-import-btn');
+    if (importBtn) {
+      importBtn.disabled = true;
+      importBtn.innerHTML = 'Import Data <span>→</span>';
+    }
+    const mergeRadio = document.querySelector('input[name="backup-import-mode"][value="merge"]');
+    if (mergeRadio) mergeRadio.checked = true;
+  };
+
+  const openBackupModal = (tab = 'export') => {
+    $('exp-count-wallets').textContent = String(state.accounts.length);
+    $('exp-count-categories').textContent = String(state.categories.length);
+    $('exp-count-transactions').textContent = String(state.transactions.length);
+    $('exp-count-debts').textContent = String(state.debts.length);
+    $('backup-export-error')?.classList.add('hidden');
+    resetBackupImportUI();
+    setBackupTab(tab);
+    openModalElement('backup-modal', tab === 'export' ? 'backup-download-btn' : 'backup-file-input');
+  };
+
+  const closeBackupModal = () => {
+    resetBackupImportUI();
+    closeModalElement('backup-modal');
+  };
+
+  const handleBackupFileSelected = async (file) => {
+    if (!file) return;
+    const errEl = $('backup-import-error');
+    const warnEl = $('backup-skipped-warn');
+    errEl?.classList.add('hidden');
+    warnEl?.classList.add('hidden');
+
+    const userId = getCurrentUserId();
+    if (!userId) {
+      if (errEl) {
+        errEl.textContent = 'Please sign in before importing a backup.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const normalized = await parseAndNormalizeBackup(text, userId, {
+        wallets: state.accounts,
+        categories: state.categories
+      });
+      state.pendingBackupImport = normalized;
+
+      $('backup-dropzone')?.classList.add('has-file');
+      if ($('backup-file-label')) $('backup-file-label').textContent = file.name;
+      if ($('backup-file-hint')) {
+        $('backup-file-hint').textContent = `${(file.size / 1024).toFixed(1)} KB · Ready to import`;
+        $('backup-file-hint').classList.remove('hidden');
+      }
+      if ($('backup-format-badge')) $('backup-format-badge').textContent = normalized.formatLabel;
+      if ($('backup-preview-meta')) {
+        $('backup-preview-meta').textContent = normalized.exportedAt
+          ? `Exported ${new Date(normalized.exportedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+          : 'Auto-converted';
+      }
+      $('imp-count-wallets').textContent = String(normalized.wallets.length);
+      $('imp-count-categories').textContent = String(normalized.categories.length);
+      $('imp-count-transactions').textContent = String(normalized.transactions.length);
+      $('imp-count-debts').textContent = String(normalized.debts.length);
+
+      if (normalized.skippedTransactions > 0 && warnEl) {
+        warnEl.textContent = `Note: ${normalized.skippedTransactions} transaction${normalized.skippedTransactions === 1 ? '' : 's'} with missing wallet or invalid amount will be skipped.`;
+        warnEl.classList.remove('hidden');
+      }
+
+      $('backup-preview')?.classList.remove('hidden');
+      const importBtn = $('backup-import-btn');
+      if (importBtn) importBtn.disabled = false;
+    } catch (err) {
+      state.pendingBackupImport = null;
+      $('backup-preview')?.classList.add('hidden');
+      const importBtn = $('backup-import-btn');
+      if (importBtn) importBtn.disabled = true;
+      if (errEl) {
+        errEl.textContent = err?.message || 'Could not read backup file.';
+        errEl.classList.remove('hidden');
+      }
+    }
+  };
+
+  $('backup-restore-btn')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    if (window.innerWidth <= 767) toggleSidebar(false);
+    openBackupModal('export');
+  });
+  $('close-backup-modal')?.addEventListener('click', closeBackupModal);
+  $('cancel-backup-export')?.addEventListener('click', closeBackupModal);
+  $('cancel-backup-import')?.addEventListener('click', closeBackupModal);
+  $('backup-tab-export')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    setBackupTab('export');
+  });
+  $('backup-tab-import')?.addEventListener('click', () => {
+    triggerHaptic(8);
+    setBackupTab('import');
+  });
+
+  $('backup-download-btn')?.addEventListener('click', async () => {
+    if (state.isExportingBackup) return;
+    triggerHaptic(8);
+    const errEl = $('backup-export-error');
+    errEl?.classList.add('hidden');
+    const btn = $('backup-download-btn');
+    state.isExportingBackup = true;
+    setButtonBusy(btn, true, '<span class="btn-spinner" aria-hidden="true"></span> Exporting...');
+    try {
+      const userId = getCurrentUserId();
+      const backup = await buildYorikoBackup(userId);
+      const fileName = await downloadBackupFile(backup);
+      showToast(`Exported ${fileName}`);
+    } catch (err) {
+      if (!(err?.message && /cancel/i.test(err.message)) && errEl) {
+        errEl.textContent = err?.message || 'Could not export backup.';
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      state.isExportingBackup = false;
+      setButtonBusy(btn, false, '', 'Download JSON <span>↓</span>');
+    }
+  });
+
+  $('backup-file-input')?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) void handleBackupFileSelected(file);
+  });
+
+  const dropzone = $('backup-dropzone');
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzone.classList.add('is-dragover');
+  });
+  dropzone?.addEventListener('dragleave', () => {
+    dropzone.classList.remove('is-dragover');
+  });
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('is-dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) void handleBackupFileSelected(file);
+  });
+
+  $('backup-import-btn')?.addEventListener('click', async () => {
+    if (state.isImportingBackup || !state.pendingBackupImport) return;
+    triggerHaptic(10);
+    const errEl = $('backup-import-error');
+    errEl?.classList.add('hidden');
+
+    const mode = document.querySelector('input[name="backup-import-mode"]:checked')?.value === 'replace'
+      ? 'replace'
+      : 'merge';
+
+    if (mode === 'replace' && !window.confirm('Replace ALL existing wallets, categories, transactions, and IOUs with this backup?')) {
+      return;
+    }
+
+    const userId = getCurrentUserId();
+    const btn = $('backup-import-btn');
+    state.isImportingBackup = true;
+    setButtonBusy(btn, true, '<span class="btn-spinner" aria-hidden="true"></span> Importing...');
+    try {
+      const summary = await applyBackupImport(state.pendingBackupImport, userId, mode);
+      await refreshFromDexie();
+      renderAll();
+      closeBackupModal();
+      const syncMsg = navigator.onLine
+        ? (summary.syncResult?.ok ? ' & synced' : ' (sync queued)')
+        : ' (saved offline)';
+      showToast(`Imported ${summary.wallets} wallets, ${summary.transactions} txns, ${summary.debts} IOUs${syncMsg}`);
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err?.message || 'Import failed.';
+        errEl.classList.remove('hidden');
+      }
+    } finally {
+      state.isImportingBackup = false;
+      setButtonBusy(btn, false, '', 'Import Data <span>→</span>');
+    }
   });
 
   $('open-new-category-btn').addEventListener('click', () => {
@@ -3538,26 +4821,11 @@ function bindEvents() {
       if (val) selectCategoryEmoji(val);
     }
   });
-  $('category-color-row')?.addEventListener('click', (e) => {
-    const swatch = e.target.closest('.category-color-swatch');
-    if (swatch) {
-      triggerHaptic(8);
-      selectCategoryColor(swatch.dataset.catColor);
-    }
-  });
-  $('category-color')?.addEventListener('input', (e) => {
-    selectCategoryColor(e.target.value);
-  });
   document.addEventListener('click', (e) => {
-    const colorPopover = $('shared-color-popover');
-    if (
-      colorPopover &&
-      !colorPopover.classList.contains('hidden') &&
-      !e.target.closest('#shared-color-popover') &&
-      !e.target.closest('#wallet-custom-color-btn') &&
-      !e.target.closest('#category-custom-color-btn')
-    ) {
-      closeColorPopover();
+    for (const picker of activeColorPickers) {
+      if (picker.isOpen() && !picker.containerEl.contains(e.target)) {
+        picker.closePopover();
+      }
     }
     const popover = $('category-emoji-popover');
     if (popover && !popover.classList.contains('hidden') && !e.target.closest('#emoji-picker-wrap')) {
@@ -3572,10 +4840,127 @@ function bindEvents() {
       toggleDebtCalendarPopover(false);
     }
   });
-  $('category-list').addEventListener('click', (e) => {
-    const delBtn = e.target.closest('[data-delete-category]');
-    if (delBtn) handleDeleteCategory(delBtn.dataset.deleteCategory);
-  });
+
+  const catListEl = $('category-list');
+  if (catListEl) {
+    catListEl.addEventListener('scroll', updateCategoryListFades, { passive: true });
+    catListEl.addEventListener('click', (e) => {
+      const upBtn = e.target.closest('[data-move-cat-up]');
+      if (upBtn && !upBtn.disabled) {
+        moveCategoryInOrder(upBtn.dataset.moveCatUp, -1);
+        return;
+      }
+      const downBtn = e.target.closest('[data-move-cat-down]');
+      if (downBtn && !downBtn.disabled) {
+        moveCategoryInOrder(downBtn.dataset.moveCatDown, 1);
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-category]');
+      if (delBtn) handleDeleteCategory(delBtn.dataset.deleteCategory);
+    });
+
+    // Pointer Events drag-and-drop (mouse + touch) on grip handle
+    let ptrDrag = null;
+    const clearDropIndicators = () => {
+      catListEl.querySelectorAll('.category-row').forEach((r) => {
+        r.classList.remove('is-dragging', 'drop-before', 'drop-after');
+      });
+    };
+
+    catListEl.addEventListener('pointerdown', (e) => {
+      const handle = e.target.closest('.category-drag-handle[data-drag-cat]');
+      if (!handle || e.button > 0) return;
+      const row = handle.closest('.category-row');
+      if (!row || row.classList.contains('is-pinned-last')) return;
+      e.preventDefault();
+      handle.setPointerCapture?.(e.pointerId);
+      ptrDrag = {
+        pointerId: e.pointerId,
+        draggedId: handle.dataset.dragCat,
+        row,
+        targetId: null,
+        placeAfter: false
+      };
+      row.classList.add('is-dragging');
+    });
+
+    catListEl.addEventListener('pointermove', (e) => {
+      if (!ptrDrag || e.pointerId !== ptrDrag.pointerId) return;
+      e.preventDefault();
+      const rows = Array.from(catListEl.querySelectorAll('.category-row:not(.is-pinned-last)'));
+      rows.forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+
+      let found = null;
+      for (const r of rows) {
+        const rect = r.getBoundingClientRect();
+        if (e.clientY >= rect.top - 4 && e.clientY <= rect.bottom + 4) {
+          found = { el: r, placeAfter: e.clientY > rect.top + rect.height / 2 };
+          break;
+        }
+      }
+      if (!found && rows.length) {
+        const firstRect = rows[0].getBoundingClientRect();
+        const lastRect = rows[rows.length - 1].getBoundingClientRect();
+        if (e.clientY < firstRect.top) found = { el: rows[0], placeAfter: false };
+        else if (e.clientY > lastRect.bottom) found = { el: rows[rows.length - 1], placeAfter: true };
+      }
+      if (found && found.el.dataset.catId !== ptrDrag.draggedId) {
+        ptrDrag.targetId = found.el.dataset.catId;
+        ptrDrag.placeAfter = found.placeAfter;
+        found.el.classList.add(found.placeAfter ? 'drop-after' : 'drop-before');
+      } else {
+        ptrDrag.targetId = null;
+      }
+    });
+
+    const finishPtrDrag = (e) => {
+      if (!ptrDrag || (e && e.pointerId !== undefined && e.pointerId !== ptrDrag.pointerId)) return;
+      const { draggedId, targetId, placeAfter } = ptrDrag;
+      ptrDrag = null;
+      clearDropIndicators();
+      if (draggedId && targetId && draggedId !== targetId) {
+        reorderCategoryRelative(draggedId, targetId, placeAfter);
+      }
+    };
+    catListEl.addEventListener('pointerup', finishPtrDrag);
+    catListEl.addEventListener('pointercancel', finishPtrDrag);
+
+    // HTML5 drag-and-drop fallback
+    let htmlDraggedId = null;
+    catListEl.addEventListener('dragstart', (e) => {
+      const row = e.target.closest('.category-row:not(.is-pinned-last)');
+      if (!row || ptrDrag) { e.preventDefault(); return; }
+      htmlDraggedId = row.dataset.catId;
+      row.classList.add('is-dragging');
+      e.dataTransfer?.setData('text/plain', htmlDraggedId);
+    });
+    catListEl.addEventListener('dragover', (e) => {
+      if (!htmlDraggedId) return;
+      const row = e.target.closest('.category-row:not(.is-pinned-last)');
+      if (!row || row.dataset.catId === htmlDraggedId) return;
+      e.preventDefault();
+      catListEl.querySelectorAll('.category-row').forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+      const rect = row.getBoundingClientRect();
+      row.classList.add(e.clientY > rect.top + rect.height / 2 ? 'drop-after' : 'drop-before');
+    });
+    catListEl.addEventListener('drop', (e) => {
+      if (!htmlDraggedId) return;
+      e.preventDefault();
+      const row = e.target.closest('.category-row:not(.is-pinned-last)');
+      const draggedId = htmlDraggedId;
+      htmlDraggedId = null;
+      const rect = row?.getBoundingClientRect();
+      const placeAfter = Boolean(rect && e.clientY > rect.top + rect.height / 2);
+      clearDropIndicators();
+      if (row && row.dataset.catId !== draggedId) {
+        reorderCategoryRelative(draggedId, row.dataset.catId, placeAfter);
+      }
+    });
+    catListEl.addEventListener('dragend', () => {
+      htmlDraggedId = null;
+      clearDropIndicators();
+    });
+  }
 
   $('nav-overview-link')?.addEventListener('click', (e) => {
     e.preventDefault();
@@ -3703,7 +5088,7 @@ function bindEvents() {
     if (!card || !card.dataset.accountId) return;
     triggerHaptic(8);
     const rawId = card.dataset.accountId;
-    state.selectedAccountId = rawId === 'all' ? 'all' : Number(rawId);
+    state.selectedAccountId = rawId === 'all' ? 'all' : String(rawId);
     state.visibleTxLimit = 15;
     renderAll();
     requestAnimationFrame(() => scrollWalletCardIntoView(rawId));
@@ -3748,6 +5133,10 @@ function bindEvents() {
 
   walletStrip.addEventListener('scroll', updateWalletScrollButtons, { passive: true });
   window.addEventListener('resize', updateWalletScrollButtons, { passive: true });
+  if (typeof ResizeObserver !== 'undefined') {
+    const walletStripRO = new ResizeObserver(() => updateWalletScrollButtons());
+    walletStripRO.observe(walletStrip);
+  }
 
   $('wallet-scroll-left')?.addEventListener('click', () => {
     triggerHaptic(8);
@@ -3777,7 +5166,7 @@ function bindEvents() {
     if (newCardBtn) {
       e.stopPropagation();
       triggerHaptic(8);
-      openWalletModal(null, 'CARD');
+      openWalletModal(null, 'card');
       return;
     }
 
@@ -3821,25 +5210,20 @@ function bindEvents() {
     setWalletModalTab('list');
   });
   $('wallet-form').addEventListener('submit', handleWalletSubmit);
+  $('wallet-name')?.addEventListener('input', updateWalletPreview);
+  $('wallet-type')?.addEventListener('change', updateWalletPreview);
 
-  $('wallet-color-picker').addEventListener('click', (e) => {
-    const btn = e.target.closest('.wallet-color-swatch');
-    if (btn) {
-      triggerHaptic(8);
-      selectWalletColor(btn.dataset.color);
-    }
+  walletColorPicker = initColorPicker($('wallet-color-picker-mount'), {
+    value: $('wallet-color')?.value || '#10B981',
+    label: 'Wallet color',
+    onChange: (hex) => selectWalletColor(hex)
   });
 
-  $('wallet-custom-color-btn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    triggerHaptic(8);
-    openColorPopover('wallet', e.currentTarget);
-  });
-
-  $('category-custom-color-btn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    triggerHaptic(8);
-    openColorPopover('category', e.currentTarget);
+  categoryColorPicker = initColorPicker($('category-color-picker-mount'), {
+    value: $('category-color')?.value || '#D92B2B',
+    label: 'Category color',
+    onChange: (hex) => selectCategoryColor(hex),
+    onOpen: () => toggleEmojiPopover(false)
   });
 
   $('wallet-initial-balance-btn')?.addEventListener('click', () => {
@@ -3855,63 +5239,6 @@ function bindEvents() {
   $('wallet-keypad')?.addEventListener('click', (e) => {
     const keyBtn = e.target.closest('.keypad-key[data-wallet-key]');
     if (keyBtn) handleWalletKeypadInput(keyBtn.dataset.walletKey);
-  });
-
-  const spectrumBox = $('color-spectrum-box');
-  let isDraggingSpectrum = false;
-  const updateSpectrumFromPointer = (clientX, clientY) => {
-    if (!spectrumBox) return;
-    const rect = spectrumBox.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    const s = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const v = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
-    state.colorHsv.s = s;
-    state.colorHsv.v = v;
-    syncSpectrumVisuals(true);
-  };
-
-  spectrumBox?.addEventListener('pointerdown', (e) => {
-    isDraggingSpectrum = true;
-    spectrumBox.setPointerCapture?.(e.pointerId);
-    updateSpectrumFromPointer(e.clientX, e.clientY);
-  });
-
-  spectrumBox?.addEventListener('pointermove', (e) => {
-    if (!isDraggingSpectrum) return;
-    updateSpectrumFromPointer(e.clientX, e.clientY);
-  });
-
-  spectrumBox?.addEventListener('pointerup', () => {
-    isDraggingSpectrum = false;
-  });
-
-  $('color-hue-slider')?.addEventListener('input', (e) => {
-    state.colorHsv.h = Number(e.target.value) || 0;
-    syncSpectrumVisuals(true);
-  });
-
-  $('color-popover-hex')?.addEventListener('input', (e) => {
-    const norm = normalizeHexColor(e.target.value);
-    if (norm) {
-      state.colorHsv = hexToHsv(norm);
-      syncSpectrumVisuals(false);
-    }
-  });
-
-  $('color-popover-hex')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (applyColorToTarget(e.target.value)) triggerHaptic(8);
-    }
-  });
-
-  $('color-popover-apply')?.addEventListener('click', () => {
-    const hex = $('color-popover-hex')?.value;
-    if (applyColorToTarget(hex)) {
-      triggerHaptic(8);
-    } else {
-      showToast('Enter a valid hex code like #30d158');
-    }
   });
 
   $('wallet-list').addEventListener('click', (e) => {
@@ -3951,9 +5278,9 @@ function bindEvents() {
     const chip = e.target.closest('.tx-wallet-chip[data-tx-wallet-id]');
     if (!chip) return;
     triggerHaptic(8);
-    const dstId = Number(chip.dataset.txWalletId);
-    $('tx-to-account').value = String(dstId);
-    const accounts = getEffectiveAccounts().filter((a) => a.id !== Number($('tx-account').value));
+    const dstId = String(chip.dataset.txWalletId || '');
+    $('tx-to-account').value = dstId;
+    const accounts = getEffectiveAccounts().filter((a) => String(a.id) !== String($('tx-account').value));
     renderTxWalletStrip($('tx-to-account-strip'), accounts, dstId);
   });
 
@@ -3997,7 +5324,7 @@ function bindEvents() {
   $('cal-next-month')?.addEventListener('click', () => shiftCalendarMonth(1));
 
   // Backdrop click closes any open modal
-  ['settle-debt-modal', 'debt-modal', 'delete-tx-modal', 'export-confirm-modal', 'delete-wallet-modal', 'modalBackdrop', 'wallet-modal', 'category-modal', 'profile-modal'].forEach((id) => {
+  ['backup-modal', 'settle-debt-modal', 'debt-modal', 'delete-tx-modal', 'export-confirm-modal', 'delete-wallet-modal', 'modalBackdrop', 'wallet-modal', 'category-modal', 'profile-modal'].forEach((id) => {
     $(id)?.addEventListener('click', (e) => {
       if (e.target === $(id)) {
         if (id === 'delete-tx-modal') closeDeleteTxModal();
@@ -4047,11 +5374,13 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     const openBackdrop = getOpenModalBackdrop();
     if (e.key === 'Escape') {
-      const colorPopover = $('shared-color-popover');
-      if (colorPopover && !colorPopover.classList.contains('hidden')) {
-        e.preventDefault();
-        closeColorPopover();
-        return;
+      for (const picker of activeColorPickers) {
+        if (picker.isOpen()) {
+          e.preventDefault();
+          picker.closePopover();
+          picker.triggerBtn?.focus();
+          return;
+        }
       }
       const debtCalPopover = $('debt-calendar-popover');
       if (debtCalPopover && !debtCalPopover.classList.contains('hidden')) {
@@ -4151,12 +5480,12 @@ function bindEvents() {
     if (val === 'all') {
       state.historyWalletIds = [];
     } else {
-      const idNum = Number(val);
-      const next = new Set(state.historyWalletIds.map(Number));
+      const idStr = String(val);
+      const next = new Set(state.historyWalletIds.map(String));
       if (input.checked) {
-        next.add(idNum);
+        next.add(idStr);
       } else {
-        next.delete(idNum);
+        next.delete(idStr);
       }
       if (accounts.length > 0 && next.size >= accounts.length) {
         state.historyWalletIds = [];
@@ -4210,40 +5539,58 @@ function bindEvents() {
     openDeleteTxModal(delBtn.dataset.deleteTx);
   });
 
-  $('mobile-bottom-nav').addEventListener('click', (e) => {
-    const item = e.target.closest('.mobile-nav-item');
-    if (!item) return;
+  $('mob-nav-add-btn')?.addEventListener('click', () => {
+    triggerHaptic(10);
+    openTransactionModal();
+  });
+
+  $('mobile-nav-dock')?.addEventListener('click', (e) => {
+    const tab = e.target.closest('.mob-nav-tab');
+    if (!tab) return;
     triggerHaptic(8);
-    const action = item.dataset.mobileNav;
+    const action = tab.dataset.mobileNav;
 
-    if (action === 'add') {
-      openTransactionModal();
-      return;
-    }
-    if (action === 'themes') {
-      const isOpen = $('sidebar')?.classList.contains('open');
-      toggleSidebar(!isOpen);
+    if (action === 'ious') {
+      setActiveView('debts');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
-    document.querySelectorAll('.mobile-nav-item').forEach((el) => el.classList.remove('active'));
-    item.classList.add('active');
+    if (action === 'wallets') {
+      updateMobileDockActive('wallets');
+      const wasOverview = state.activeView === 'overview';
+      setActiveView('overview');
+      const walletsSection = $('wallets');
+      if (walletsSection && wasOverview) {
+        walletsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      openWalletModal();
+      updateMobileDockActive('wallets');
+      return;
+    }
 
+    if (action === 'history') {
+      setActiveView('overview');
+      updateMobileDockActive('history');
+      const target = $('transactions');
+      if (target) {
+        requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      }
+      return;
+    }
+
+    // overview
+    const alreadyOverview = state.activeView === 'overview';
     setActiveView('overview');
-    const targetMap = {
-      overview: 'overview',
-      wallets: 'wallets',
-      history: 'transactions'
-    };
-    const target = $(targetMap[action]);
-    if (target) {
-      requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    updateMobileDockActive('overview');
+    if (alreadyOverview) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   });
 
   window.addEventListener('online', () => {
     state.isOffline = false;
-    syncAndRefresh();
+    void syncAndRefresh(false);
   });
 
   window.addEventListener('offline', () => {
@@ -4252,34 +5599,65 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.onLine && state.pendingTxns.length > 0) {
-      syncAndRefresh();
+    if (document.visibilityState === 'visible' && navigator.onLine && state.pendingCount > 0) {
+      void syncAndRefresh(false);
     }
   });
 }
 
-function prewarmBackend() {
-  if (!navigator.onLine) return;
-  fetch(`${API_BASE}/`, { mode: 'no-cors' }).catch(() => {});
-}
-
-function init() {
-  prewarmBackend();
-  applyThemeAndAccent(
-    state.user?.themeMode || state.theme,
-    state.user?.accentColor || state.accent
-  );
+async function init() {
+  applyThemeAndAccent(state.theme, state.accent);
   applySidebarState();
-  deduplicatePendingQueue();
   bindEvents();
+
+  onSyncStatusChange((info) => {
+    state.syncStatus = info.status;
+    state.isSyncing = info.status === 'syncing';
+    state.pendingCount = info.pendingCount || 0;
+    state.syncError = info.lastError || null;
+    updateSyncBadge();
+  });
 
   window.addEventListener('resize', applySidebarState);
 
-  if (state.token) {
-    showAppShell();
-    syncAndRefresh();
-  } else {
-    showAuthView();
+  if (!isSupabaseConfigured) {
+    showAuthView('Supabase is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to frontend/.env.local and rebuild.', 'login', false);
+    runBootIntro('auth');
+    return;
+  }
+
+  onAuthStateChange(async (event, session) => {
+    if (event === 'SIGNED_OUT') {
+      await clearSession(false);
+      if (isNativePlatform()) showAuthView('', 'login', true);
+      else showLandingView();
+      return;
+    }
+    if (session?.user) {
+      state.session = session;
+      state.user = session.user;
+    }
+  });
+
+  try {
+    const session = await getSession();
+    if (session?.user) {
+      state.session = session;
+      state.user = session.user;
+      await bootstrapSignedInSession({ fromIntro: true });
+    } else {
+      await clearSession(false);
+      if (shouldBypassLanding()) {
+        showAuthView('', 'login', false);
+        requestAnimationFrame(() => runBootIntro('auth'));
+      } else {
+        showLandingView({ fromIntro: true });
+        requestAnimationFrame(() => runBootIntro('landing'));
+      }
+    }
+  } catch (err) {
+    showAuthView(err?.message || 'Unable to verify session. Please sign in.', 'login', false);
+    requestAnimationFrame(() => runBootIntro('auth'));
   }
 }
 

@@ -1,71 +1,278 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-accent="emerald">
+<html lang="en" data-theme="dark" data-accent="crimson">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#0A0A0C">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Moneta — Personal Finance Manager</title>
+  <title>Yoriko — Personal Finance Manager</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
   <script>
     try {
-      if (localStorage.getItem('moneta_token')) {
+      var savedTheme = localStorage.getItem('yoriko_theme');
+      var savedAccent = (localStorage.getItem('yoriko_accent') || '').toLowerCase();
+      var accentMap = { crimson: 'crimson', emerald: 'emerald', sky: 'sky', cyan: 'sky', mono: 'mono', obsidian: 'mono', pink: 'crimson', amber: 'crimson', violet: 'crimson' };
+      var resolvedAccent = accentMap[savedAccent] || 'crimson';
+      if (savedTheme === 'light' || savedTheme === 'dark') {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+      document.documentElement.dataset.accent = resolvedAccent;
+      if (localStorage.getItem('yoriko_supabase_auth')) {
         document.documentElement.classList.add('has-session');
+      }
+      var isNativeApp = Boolean(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
+      var hasAppBypass = location.hash === '#app' || new URLSearchParams(location.search).get('app') === '1';
+      if (isNativeApp) {
+        document.documentElement.classList.add('is-native');
+      }
+      if (isNativeApp || hasAppBypass) {
+        document.documentElement.classList.add('bypass-landing');
+      }
+      if (!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+        document.documentElement.classList.add('intro-locking');
       }
     } catch (e) {}
   </script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <!-- Auth Screen (shown when logged out) -->
-  <section class="auth-view" id="auth-view" aria-label="Authentication">
-    <div class="auth-card">
-      <div class="auth-brand">
-        <span class="brand-mark"><span></span><span></span><span></span></span>
-        <span>moneta<span class="brand-dot">.</span></span>
-      </div>
-      <p class="auth-subtitle">Sign in to manage your accounts and transactions.</p>
+  <!-- Unified Split-Layer Sun-Cut FLIP Boot Intro Stage -->
+  <div class="intro-stage" id="intro-stage" aria-hidden="true">
+    <div class="intro-backdrop" id="intro-backdrop"></div>
+    <div class="intro-logo-mover" id="intro-logo-mover">
+      <svg viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" class="yoriko-mark yoriko-suncut intro-mover-svg" id="intro-mover-svg">
+        <path class="yoriko-blade-left" d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+        <path class="yoriko-blade-right" d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+        <circle class="yoriko-sun" cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+      </svg>
+    </div>
+  </div>
 
-      <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
-        <button type="button" class="auth-tab active" id="auth-tab-login" data-mode="login" role="tab" aria-selected="true">Sign in</button>
-        <button type="button" class="auth-tab" id="auth-tab-register" data-mode="register" role="tab" aria-selected="false">Create account</button>
-      </div>
-
-      <form id="auth-form" novalidate>
-        <div class="auth-field hidden" id="auth-name-group">
-          <label class="form-label" for="auth-name">Full Name</label>
-          <input class="form-input" id="auth-name" type="text" placeholder="e.g. Sarfaraz" autocomplete="name" maxlength="100">
-        </div>
-
-        <div class="auth-field">
-          <label class="form-label" for="auth-email">Email</label>
-          <input class="form-input" id="auth-email" type="email" placeholder="you@example.com" autocomplete="email" required>
-        </div>
-
-        <div class="auth-field">
-          <label class="form-label" for="auth-password">Password</label>
-          <input class="form-input" id="auth-password" type="password" placeholder="Minimum 6 characters" autocomplete="current-password" minlength="6" required>
-        </div>
-
-        <p class="auth-error hidden" id="auth-error" role="alert"></p>
-
-        <button type="submit" class="primary-button auth-submit" id="auth-submit">
-          <span>Sign in</span>
+  <!-- OLED Web Landing Page (shown when logged out on web without #app) -->
+  <section class="landing-view hidden" id="landing-view" aria-label="Welcome to Yoriko">
+    <header class="landing-nav">
+      <a class="landing-brand" href="#landing-top" aria-label="Yoriko">
+        <span class="yoriko-logo yoriko-logo--horizontal">
+          <svg width="24" height="24" viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="yoriko-mark" id="landing-nav-mark">
+            <path d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+            <path d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+            <circle cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+          </svg>
+          <span class="yoriko-wordmark yoriko-wordmark--horizontal">yoriko</span>
+        </span>
+      </a>
+      <nav class="landing-nav-actions" aria-label="Landing actions">
+        <button type="button" class="theme-icon-btn" id="landing-theme-toggle" aria-label="Switch to light mode" title="Switch to light mode" aria-pressed="false">
+          <svg class="theme-icon theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="theme-icon theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         </button>
-      </form>
+        <button type="button" class="landing-ghost-btn" id="landing-nav-signin">Sign in</button>
+        <button type="button" class="landing-crimson-btn" id="landing-nav-open">Open App</button>
+      </nav>
+    </header>
+
+    <div class="landing-content" id="landing-top">
+      <div class="landing-hero">
+        <div class="landing-hero-copy">
+          <div class="landing-emblem" aria-hidden="true">
+            <svg width="56" height="56" viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" class="yoriko-mark" id="landing-hero-mark">
+              <path class="yoriko-blade-left" d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+              <path class="yoriko-blade-right" d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+              <circle class="yoriko-sun" cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+            </svg>
+          </div>
+          <h1 class="landing-headline">Calm clarity for your money.</h1>
+          <p class="landing-subtitle">Offline-first wallets, expenses, and IOUs—instant on mobile, synced everywhere.</p>
+          <div class="landing-cta-row">
+            <button type="button" class="landing-crimson-btn landing-cta-lg" id="landing-get-started">
+              <span>Get Started</span>
+              <span aria-hidden="true">→</span>
+            </button>
+            <button type="button" class="landing-ghost-btn landing-cta-lg" id="landing-signin">Sign in</button>
+          </div>
+        </div>
+
+        <div class="landing-preview-wrap" aria-label="Yoriko dashboard preview">
+          <div class="landing-preview-card">
+            <div class="preview-card-top">
+              <span class="preview-eyebrow">TOTAL BALANCE</span>
+              <span class="preview-sync-pill"><i aria-hidden="true"></i> Synced</span>
+            </div>
+            <div class="preview-balance">₹48,250.00</div>
+            <div class="preview-wallets">
+              <span class="preview-chip"><em style="background:#30d158"></em>Cash</span>
+              <span class="preview-chip"><em style="background:#0a84ff"></em>Bank</span>
+              <span class="preview-chip"><em style="background:#bf5af2"></em>UPI</span>
+            </div>
+            <div class="preview-divider"></div>
+            <div class="preview-tx-list">
+              <div class="preview-tx-row">
+                <span class="preview-tx-icon income">↙</span>
+                <div class="preview-tx-copy">
+                  <strong>Freelance Retainer</strong>
+                  <span>Income · Bank</span>
+                </div>
+                <span class="preview-tx-amt income">+₹15,000</span>
+              </div>
+              <div class="preview-tx-row">
+                <span class="preview-tx-icon expense">↗</span>
+                <div class="preview-tx-copy">
+                  <strong>Coffee &amp; Groceries</strong>
+                  <span>Expense · UPI</span>
+                </div>
+                <span class="preview-tx-amt expense">−₹420</span>
+              </div>
+              <div class="preview-tx-row">
+                <span class="preview-tx-icon transfer">⇄</span>
+                <div class="preview-tx-copy">
+                  <strong>ATM Withdrawal</strong>
+                  <span>Transfer · Bank → Cash</span>
+                </div>
+                <span class="preview-tx-amt transfer">₹2,500</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <section class="landing-bento" aria-label="Key features">
+        <article class="bento-card">
+          <div class="bento-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <h2>Instant Offline Logging</h2>
+          <p>Log expenses in seconds with zero loading spinners—works smoothly even with no internet connection.</p>
+        </article>
+        <article class="bento-card">
+          <div class="bento-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-15.4 6.4L3 16"/><path d="M3 12a9 9 0 0 1 15.4-6.4L21 8"/><polyline points="3 21 3 16 8 16"/><polyline points="16 8 21 8 21 3"/></svg>
+          </div>
+          <h2>Automatic Cloud Sync</h2>
+          <p>Every transaction, wallet, and balance stays quietly in sync across your phone and desktop the moment you're online.</p>
+        </article>
+        <article class="bento-card">
+          <div class="bento-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+          </div>
+          <h2>Private &amp; Always Yours</h2>
+          <p>No ads, no forced bank logins, and one-tap PDF, CSV, and JSON backups whenever you want your data.</p>
+        </article>
+      </section>
+    </div>
+
+    <footer class="landing-footer">
+      <span class="yoriko-logo yoriko-logo--horizontal">
+        <svg width="20" height="20" viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="yoriko-mark">
+          <path d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+          <path d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+          <circle cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+        </svg>
+        <span class="yoriko-wordmark" style="font-size:15px;">yoriko</span>
+      </span>
+      <button type="button" class="landing-ghost-btn" id="landing-launch-cta">Launch Yoriko →</button>
+    </footer>
+  </section>
+
+  <!-- Auth Screen (shown when logged out) -->
+  <section class="auth-view hidden" id="auth-view" aria-label="Authentication">
+    <div class="auth-bg-grid" aria-hidden="true"></div>
+    <div class="auth-bg-glow" aria-hidden="true"></div>
+
+    <button type="button" class="auth-back-link" id="auth-back-landing">← Back to overview</button>
+    <button type="button" class="theme-icon-btn auth-theme-btn" id="auth-theme-toggle" aria-label="Switch to light mode" title="Switch to light mode" aria-pressed="false">
+      <svg class="theme-icon theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+      <svg class="theme-icon theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    </button>
+
+    <div class="auth-stage">
+      <div class="auth-card" id="auth-card">
+        <div class="auth-brand">
+          <span class="yoriko-logo yoriko-logo--stacked" aria-label="Yoriko">
+            <svg width="64" height="64" viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="yoriko-mark" id="auth-logo-mark">
+              <path class="yoriko-blade-left" d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+              <path class="yoriko-blade-right" d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+              <circle class="yoriko-sun" cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+            </svg>
+            <span class="yoriko-wordmark yoriko-wordmark--stacked">yoriko</span>
+          </span>
+        </div>
+        <p class="auth-subtitle" id="auth-subtitle">Welcome back to your personal ledger.</p>
+
+        <div class="auth-tabs" id="auth-tabs" role="tablist" aria-label="Authentication mode" data-mode="login">
+          <span class="auth-tab-indicator" aria-hidden="true"></span>
+          <button type="button" class="auth-tab active" id="auth-tab-login" data-mode="login" role="tab" aria-selected="true">Sign in</button>
+          <button type="button" class="auth-tab" id="auth-tab-register" data-mode="register" role="tab" aria-selected="false">Create account</button>
+        </div>
+
+        <form id="auth-form" novalidate>
+          <div class="auth-field hidden" id="auth-name-group">
+            <label class="form-label" for="auth-name">Full Name</label>
+            <div class="input-wrap">
+              <span class="input-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              </span>
+              <input class="form-input" id="auth-name" type="text" placeholder="e.g. Sarfaraz" autocomplete="name" maxlength="100">
+            </div>
+          </div>
+
+          <div class="auth-field">
+            <label class="form-label" for="auth-email">Email</label>
+            <div class="input-wrap">
+              <span class="input-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+              </span>
+              <input class="form-input" id="auth-email" type="email" placeholder="you@example.com" autocomplete="email" required>
+            </div>
+          </div>
+
+          <div class="auth-field">
+            <label class="form-label" for="auth-password">Password</label>
+            <div class="input-wrap has-toggle">
+              <span class="input-icon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2.5"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </span>
+              <input class="form-input" id="auth-password" type="password" placeholder="Minimum 6 characters" autocomplete="current-password" minlength="6" required>
+              <button type="button" class="input-toggle-btn" id="auth-password-toggle" aria-label="Show password" aria-pressed="false">
+                <svg class="eye-show" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+                <svg class="eye-hide hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <p class="auth-error hidden" id="auth-error" role="alert"></p>
+
+          <button type="submit" class="primary-button auth-submit" id="auth-submit">
+            <span>Sign in</span>
+          </button>
+        </form>
+      </div>
+
+      <p class="auth-trust-strip" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2.5"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span>Offline-first · Private · Instant sync</span>
+      </p>
     </div>
   </section>
 
   <!-- Main App Shell (shown when logged in) -->
   <div class="app-shell hidden" id="app-shell">
     <aside class="sidebar" id="sidebar">
-      <a class="brand" href="#overview" aria-label="Moneta home">
-        <span class="brand-mark"><span></span><span></span><span></span></span>
-        <span>moneta<span class="brand-dot">.</span></span>
+      <a class="brand" href="#overview" aria-label="Yoriko home">
+        <span class="yoriko-logo yoriko-logo--horizontal">
+          <svg width="26" height="26" viewBox="22 22 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="yoriko-mark" id="sidebar-logo-mark">
+            <path d="M 25 25 L 53.5 53.5 L 53.5 68 L 46.5 75 L 46.5 56.4 L 28.4 38.3 Z" fill="currentColor" />
+            <path d="M 75 25 L 71.6 38.3 L 56.4 53.5 L 51.45 48.55 Z" fill="currentColor" />
+            <circle cx="50" cy="32.5" r="7.5" fill="#D92B2B" />
+          </svg>
+          <span class="yoriko-wordmark yoriko-wordmark--horizontal">yoriko</span>
+        </span>
       </a>
 
       <div class="side-label">WORKSPACE</div>
@@ -86,40 +293,31 @@
           <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg></span>
           Manage Categories
         </button>
-        <button type="button" class="nav-link nav-btn" id="export-pdf-btn">
-          <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span>
-          Export PDF
-        </button>
-        <button type="button" class="nav-link nav-btn" id="export-csv-btn">
-          <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span>
-          Export CSV
+        <button type="button" class="nav-link nav-btn" id="backup-restore-btn">
+          <span class="nav-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span>
+          Backup &amp; Restore
         </button>
       </nav>
 
       <div class="sidebar-bottom">
-        <!-- Theme & Accent Picker -->
-        <div class="theme-picker" id="theme-picker">
-          <div class="theme-picker-head">
-            <span class="side-label">APPEARANCE</span>
-            <button type="button" class="theme-toggle-btn" id="theme-toggle" aria-label="Toggle dark or light theme" title="Switch theme">
-              <span class="theme-toggle-icon" id="theme-toggle-icon">☾</span>
-              <span id="theme-toggle-label">Dark</span>
-            </button>
-          </div>
-          <div class="accent-swatches" role="group" aria-label="Accent color">
-            <button type="button" class="accent-swatch active" data-accent-choice="emerald" aria-label="Emerald accent" title="Emerald"></button>
-            <button type="button" class="accent-swatch" data-accent-choice="cyan" aria-label="Cyan accent" title="Cyan"></button>
-            <button type="button" class="accent-swatch" data-accent-choice="pink" aria-label="Pink accent" title="Pink"></button>
-            <button type="button" class="accent-swatch" data-accent-choice="amber" aria-label="Amber accent" title="Amber"></button>
-            <button type="button" class="accent-swatch" data-accent-choice="violet" aria-label="Violet accent" title="Violet"></button>
-          </div>
+        <!-- Slim Light / Dark Segmented Switch -->
+        <div class="sidebar-mode-switch" id="sidebar-mode-switch" role="group" aria-label="Color mode" data-mode="dark">
+          <span class="sidebar-mode-thumb" aria-hidden="true"></span>
+          <button type="button" class="sidebar-mode-btn" id="mode-btn-light" data-mode-choice="light" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <span>Light</span>
+          </button>
+          <button type="button" class="sidebar-mode-btn active" id="mode-btn-dark" data-mode-choice="dark" aria-pressed="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            <span>Dark</span>
+          </button>
         </div>
 
         <div class="side-label">YOUR SPACE</div>
         <div class="profile-card">
-          <div class="avatar" id="user-initials">U</div>
+          <div class="avatar" id="user-initials" role="button" tabindex="0" aria-label="Edit profile" title="Edit profile">U</div>
           <div class="profile-copy">
-            <strong id="user-name">Moneta User</strong>
+            <strong id="user-name">Yoriko User</strong>
             <span id="user-email-label">Personal account</span>
           </div>
         </div>
@@ -127,8 +325,6 @@
           <button type="button" class="profile-action-btn" id="edit-profile-btn">Edit profile</button>
           <button type="button" class="profile-action-btn danger" id="logout-btn">Sign out</button>
         </div>
-
-        <div class="sidebar-foot">MONETA</div>
       </div>
     </aside>
 
@@ -143,12 +339,6 @@
             <polyline class="sidebar-chevron" points="16 9 13 12 16 15"/>
           </svg>
         </button>
-        <button type="button" class="icon-button navbar-home-btn active" id="navbar-home-btn" aria-label="Go to Overview" title="Home (Overview)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 10.5L12 3l9 7.5"/>
-            <path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>
-          </svg>
-        </button>
         <div class="breadcrumb"><strong id="pageTitle">Overview</strong></div>
         <div class="topbar-actions">
           <div class="sync-status-wrap" id="sync-status-wrap">
@@ -157,13 +347,18 @@
               class="sync-status-btn"
               id="sync-status-btn"
               data-sync="synced"
-              aria-label="Sync status: Synced · Up to date"
+              data-expanded="false"
+              aria-label="Sync status: Synced"
               aria-expanded="false"
               aria-controls="sync-status-popover"
-              title="Sync status"
+              title="Synced"
             >
               <span class="sync-status-dot" aria-hidden="true"></span>
-              <span class="sync-status-count hidden" id="sync-status-count" aria-hidden="true"></span>
+              <span class="sync-status-fold" aria-hidden="true">
+                <span class="sync-status-fold-inner">
+                  <span class="sync-status-label" id="sync-status-label">Synced</span>
+                </span>
+              </span>
             </button>
             <div class="sync-status-popover hidden" id="sync-status-popover" data-sync="synced" role="status">
               <span class="sync-popover-dot" aria-hidden="true"></span>
@@ -226,17 +421,17 @@
         <article class="summary-card">
           <div class="card-topline"><span>Income</span><span class="metric-icon income-icon">↙</span></div>
           <div class="metric-value" id="totalIncome">₹0.00</div>
-          <div class="metric-foot"><span class="positive-text">Inflows</span><span class="muted">Selected scope</span></div>
+          <div class="metric-foot"><span class="positive-text">Inflows</span><span class="muted" id="incomeCountLabel"></span></div>
         </article>
         <article class="summary-card">
           <div class="card-topline"><span>Expenses</span><span class="metric-icon expense-icon">↗</span></div>
           <div class="metric-value" id="totalExpenses">₹0.00</div>
-          <div class="metric-foot"><span class="negative-text">Outflows</span><span class="muted">Selected scope</span></div>
+          <div class="metric-foot"><span class="negative-text">Outflows</span><span class="muted" id="expenseCountLabel"></span></div>
         </article>
         <article class="summary-card">
           <div class="card-topline"><span>Savings rate</span><span class="metric-icon savings-icon">%</span></div>
           <div class="metric-value" id="savingsRate">0.0%</div>
-          <div class="metric-foot"><span class="positive-text">Net retained</span><span class="muted">Of income</span></div>
+          <div class="metric-foot"><span class="neutral-text" id="savingsRateLabel">Break-even</span><span class="muted" id="savingsRateMeta">Of income</span></div>
         </article>
       </section>
 
@@ -251,10 +446,11 @@
             <span><i class="legend-dot expense-dot"></i> Expenses</span>
           </div>
           <div class="bar-chart" id="barChart" role="img" aria-label="Income and expense comparison chart">
-            <div class="chart-y-labels"><span>20k</span><span>15k</span><span>10k</span><span>5k</span><span>0</span></div>
+            <div class="chart-y-labels"><span>₹20k</span><span>₹15k</span><span>₹10k</span><span>₹5k</span><span>₹0</span></div>
             <div class="chart-plot">
               <div class="grid-lines"><i></i><i></i><i></i><i></i><i></i></div>
               <div class="bar-groups" id="barGroups"></div>
+              <div class="chart-tooltip hidden" id="chartTooltip" role="tooltip" aria-hidden="true"></div>
             </div>
           </div>
           <div class="chart-caption"><span><b class="caption-dot green"></b> Income</span><strong id="incomeCaption">₹0</strong><span><b class="caption-dot orange"></b> Expenses</span><strong id="expenseCaption">₹0</strong></div>
@@ -338,7 +534,7 @@
         <div class="table-footer"><span id="transactionCount">Showing 0 transactions</span><span class="sample-label" id="storage-label"><i></i> Synced</span></div>
       </section>
 
-      <footer class="page-footer"><span>Moneta</span><span>Offline-first ledger</span></footer>
+      <footer class="page-footer"><span>Yoriko</span><span>Offline-first ledger</span></footer>
       </div>
 
       <!-- Friends & IOUs View -->
@@ -380,26 +576,63 @@
       </section>
     </main>
 
-    <!-- Floating Frosted Glass Dock (< 768px) -->
-    <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile navigation">
-      <button type="button" class="mobile-nav-item active" data-mobile-nav="overview">
-        <span class="mobile-nav-icon">▦</span>
-        <span>Overview</span>
+    <!-- Floating Frosted Glass Elevated Center Crest Dock (< 768px) -->
+    <nav class="mobile-nav-dock" id="mobile-nav-dock" aria-label="Mobile navigation">
+      <button type="button" class="mob-nav-tab active" id="mob-nav-overview" data-mobile-nav="overview" aria-current="page">
+        <span class="mob-nav-icon" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7.5" height="7.5" rx="2"/>
+            <rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/>
+            <rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/>
+            <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>
+          </svg>
+        </span>
+        <span class="mob-nav-label">Overview</span>
+        <span class="mob-nav-dot" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mobile-nav-item" data-mobile-nav="wallets">
-        <span class="mobile-nav-icon">◫</span>
-        <span>Wallets</span>
+
+      <button type="button" class="mob-nav-tab" id="mob-nav-wallets" data-mobile-nav="wallets">
+        <span class="mob-nav-icon" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="5" width="19" height="14" rx="3"/>
+            <path d="M2.5 10h19"/>
+            <circle cx="16.5" cy="14.2" r="1" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <span class="mob-nav-label">Wallets</span>
+        <span class="mob-nav-dot" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mobile-nav-item mobile-nav-add" data-mobile-nav="add" id="mobile-add-btn" aria-label="Add transaction">
-        <span class="mobile-nav-plus">＋</span>
+
+      <button type="button" class="mob-nav-crest-btn" id="mob-nav-add-btn" data-mobile-nav="add" aria-label="Add transaction">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="12" y1="5" x2="12" y2="19"/>
+          <line x1="5" y1="12" x2="19" y2="12"/>
+        </svg>
       </button>
-      <button type="button" class="mobile-nav-item" data-mobile-nav="history">
-        <span class="mobile-nav-icon">↕</span>
-        <span>History</span>
+
+      <button type="button" class="mob-nav-tab" id="mob-nav-history" data-mobile-nav="history">
+        <span class="mob-nav-icon" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 4h16v16l-2.5-1.5L15 20l-3-1.5L9 20l-2.5-1.5L4 20V4z"/>
+            <line x1="8" y1="9" x2="16" y2="9"/>
+            <line x1="8" y1="13" x2="13" y2="13"/>
+          </svg>
+        </span>
+        <span class="mob-nav-label">History</span>
+        <span class="mob-nav-dot" aria-hidden="true"></span>
       </button>
-      <button type="button" class="mobile-nav-item" data-mobile-nav="themes" id="mobile-themes-btn">
-        <span class="mobile-nav-icon">◐</span>
-        <span>Themes</span>
+
+      <button type="button" class="mob-nav-tab" id="mob-nav-ious" data-mobile-nav="ious">
+        <span class="mob-nav-icon" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="3.5"/>
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+            <path d="M16 3.13a3.5 3.5 0 0 1 0 6.74"/>
+          </svg>
+        </span>
+        <span class="mob-nav-label">IOUs</span>
+        <span class="mob-nav-dot" aria-hidden="true"></span>
       </button>
     </nav>
   </div>
@@ -530,49 +763,54 @@
           <form id="wallet-form" class="wallet-form">
             <input type="hidden" id="wallet-id" value="">
             <div class="wallet-form-head">
-              <strong id="wallet-form-title">Add New Wallet</strong>
-              <button type="button" class="text-button hidden" id="wallet-reset-btn">Cancel edit</button>
+              <div class="wallet-form-head-left">
+                <strong id="wallet-form-title">Add New Wallet</strong>
+                <button type="button" class="text-button hidden" id="wallet-reset-btn">Cancel edit</button>
+              </div>
+              <div class="wallet-live-preview" id="wallet-live-preview" style="--w-color:#10B981" aria-label="Wallet preview">
+                <span class="wallet-preview-dot" aria-hidden="true"></span>
+                <span class="wallet-preview-name" id="wallet-preview-name">Wallet preview</span>
+                <span class="wallet-preview-type" id="wallet-preview-type">CASH</span>
+                <strong class="wallet-preview-bal" id="wallet-preview-bal">₹0</strong>
+              </div>
             </div>
-            <div class="form-row">
+            <div class="form-row wallet-form-row">
               <div>
                 <label class="form-label" for="wallet-name">Wallet Name</label>
-                <input class="form-input" id="wallet-name" type="text" placeholder="e.g. HDFC Bank, Metro Card" maxlength="80" required>
+                <input class="form-input wallet-input" id="wallet-name" type="text" placeholder="e.g. Savings Bank, Metro Card" maxlength="80" required>
               </div>
               <div>
                 <label class="form-label" for="wallet-type">Type</label>
-                <select class="form-input" id="wallet-type">
-                  <option value="WALLET">Wallet</option>
-                  <option value="BANK">Bank</option>
-                  <option value="CARD">Card</option>
-                  <option value="TRANSIT">Transit</option>
-                  <option value="OTHER">Other</option>
-                </select>
+                <div class="category-select-wrap">
+                  <select class="form-input wallet-input category-select" id="wallet-type">
+                    <option value="cash">Cash</option>
+                    <option value="bank">Bank</option>
+                    <option value="upi">UPI</option>
+                    <option value="card">Card</option>
+                  </select>
+                  <svg class="category-select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"/>
+                  </svg>
+                </div>
               </div>
             </div>
 
-            <label class="form-label">Color</label>
-            <div class="wallet-color-picker" id="wallet-color-picker" role="group" aria-label="Wallet color">
-              <button type="button" class="wallet-color-swatch active" data-color="#34d399" style="--swatch:#34d399" aria-label="Emerald"></button>
-              <button type="button" class="wallet-color-swatch" data-color="#38bdf8" style="--swatch:#38bdf8" aria-label="Sky"></button>
-              <button type="button" class="wallet-color-swatch" data-color="#f472b6" style="--swatch:#f472b6" aria-label="Pink"></button>
-              <button type="button" class="wallet-color-swatch" data-color="#fbbf24" style="--swatch:#fbbf24" aria-label="Amber"></button>
-              <button type="button" class="wallet-color-swatch" data-color="#a78bfa" style="--swatch:#a78bfa" aria-label="Violet"></button>
-              <button type="button" class="wallet-color-swatch" data-color="#fb7185" style="--swatch:#fb7185" aria-label="Coral"></button>
-              <button type="button" class="custom-color-trigger" id="wallet-custom-color-btn" aria-expanded="false" aria-controls="shared-color-popover" aria-label="Choose custom wallet color" title="Custom color"><span>+</span></button>
-            </div>
-            <input type="hidden" id="wallet-color" value="#34d399">
-
-            <div class="form-row">
+            <div class="form-row wallet-form-row">
               <div>
                 <label class="form-label" id="wallet-initial-balance-label">Initial Balance (₹)</label>
                 <input type="hidden" id="wallet-initial-balance" value="0">
-                <button type="button" class="form-input amount-tap-field" id="wallet-initial-balance-btn" aria-labelledby="wallet-initial-balance-label">₹0</button>
+                <button type="button" class="form-input wallet-input amount-tap-field" id="wallet-initial-balance-btn" aria-labelledby="wallet-initial-balance-label">₹0</button>
               </div>
               <div>
-                <label class="form-label" id="wallet-threshold-label">Low Balance Alert (₹)</label>
-                <input type="hidden" id="wallet-threshold" value="">
-                <button type="button" class="form-input amount-tap-field" id="wallet-threshold-btn" aria-labelledby="wallet-threshold-label">Optional</button>
+                <label class="form-label">Color</label>
+                <input type="hidden" id="wallet-color" value="#10B981">
+                <div id="wallet-color-picker-mount"></div>
               </div>
+            </div>
+            <div class="hidden" aria-hidden="true">
+              <label class="form-label" id="wallet-threshold-label">Low Balance Alert (₹)</label>
+              <input type="hidden" id="wallet-threshold" value="">
+              <button type="button" class="form-input amount-tap-field" id="wallet-threshold-btn" aria-labelledby="wallet-threshold-label">Optional</button>
             </div>
 
             <div class="tx-keypad hidden" id="wallet-keypad" role="group" aria-label="Wallet amount keypad">
@@ -778,44 +1016,56 @@
 
   <!-- Manage Categories Bottom Sheet / Modal -->
   <div class="modal-backdrop hidden" id="category-modal" role="presentation">
-    <section class="modal wallet-modal" role="dialog" aria-modal="true" aria-labelledby="categoryModalTitle">
+    <section class="modal wallet-modal category-modal" role="dialog" aria-modal="true" aria-labelledby="categoryModalTitle">
       <div class="sheet-handle" aria-hidden="true"></div>
       <div class="modal-heading">
         <div><p class="eyebrow">CUSTOM CATEGORIES</p><h2 id="categoryModalTitle">Manage categories</h2></div>
         <button class="icon-button close-button" id="close-category-modal" aria-label="Close">×</button>
       </div>
 
-      <div class="wallet-list" id="category-list"></div>
+      <div class="category-list-frame" id="category-list-frame">
+        <div class="category-list" id="category-list" role="list" aria-label="Categories"></div>
+      </div>
 
-      <form id="category-form" class="wallet-form">
-        <div class="wallet-form-head">
+      <div class="category-modal-divider" aria-hidden="true"></div>
+
+      <form id="category-form" class="category-form">
+        <div class="category-form-head">
           <strong>Add custom category</strong>
-          <span class="category-preview-pill" id="category-preview-pill" style="--cat-color:#30d158">
-            <span class="preview-dot"></span>
-            <span id="category-preview-text">☕ Preview</span>
+          <span class="category-preview-pill" id="category-preview-pill" style="--cat-color:#D92B2B">
+            <span class="preview-dot" aria-hidden="true"></span>
+            <span class="preview-emoji" id="category-preview-emoji" aria-hidden="true">☕</span>
+            <span class="preview-text" id="category-preview-text">Preview</span>
           </span>
         </div>
-        <div class="form-row">
+        <div class="form-row category-form-row">
           <div>
             <label class="form-label" for="category-name">Category Name</label>
-            <input class="form-input" id="category-name" type="text" placeholder="e.g. Subscriptions, Coffee" maxlength="40" required>
+            <input class="form-input category-input" id="category-name" type="text" placeholder="e.g. Subscriptions, Coffee" maxlength="40" required>
           </div>
           <div>
             <label class="form-label" for="category-type">Type</label>
-            <select class="form-input" id="category-type">
-              <option value="EXPENSE">Expense</option>
-              <option value="INCOME">Income</option>
-            </select>
+            <div class="category-select-wrap">
+              <select class="form-input category-input category-select" id="category-type">
+                <option value="EXPENSE">Expense</option>
+                <option value="INCOME">Income</option>
+              </select>
+              <svg class="category-select-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+            </div>
           </div>
         </div>
-        <div class="form-row">
+        <div class="form-row category-form-row">
           <div class="emoji-picker-wrap" id="emoji-picker-wrap">
             <label class="form-label" for="category-emoji-trigger">Emoji / Icon</label>
             <input type="hidden" id="category-emoji" value="☕">
-            <button type="button" class="emoji-trigger-btn" id="category-emoji-trigger" aria-expanded="false" aria-controls="category-emoji-popover">
+            <button type="button" class="emoji-trigger-btn category-input" id="category-emoji-trigger" aria-expanded="false" aria-controls="category-emoji-popover">
               <span class="emoji-current" id="category-emoji-current">☕</span>
               <span class="emoji-trigger-text">Choose icon</span>
-              <span class="emoji-chevron">▾</span>
+              <svg class="category-select-chevron-inline" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
             </button>
             <div class="emoji-popover hidden" id="category-emoji-popover" role="dialog" aria-label="Choose category icon">
               <input type="text" class="form-input emoji-custom-input" id="category-emoji-custom" placeholder="Filter or paste custom emoji..." maxlength="8" aria-label="Filter or paste custom emoji">
@@ -824,15 +1074,8 @@
           </div>
           <div>
             <label class="form-label" for="category-color">Color</label>
-            <div class="category-color-row" id="category-color-row">
-              <button type="button" class="wallet-color-swatch category-color-swatch active" data-cat-color="#30d158" style="--swatch:#30d158" aria-label="Emerald"></button>
-              <button type="button" class="wallet-color-swatch category-color-swatch" data-cat-color="#38bdf8" style="--swatch:#38bdf8" aria-label="Sky"></button>
-              <button type="button" class="wallet-color-swatch category-color-swatch" data-cat-color="#f472b6" style="--swatch:#f472b6" aria-label="Pink"></button>
-              <button type="button" class="wallet-color-swatch category-color-swatch" data-cat-color="#fbbf24" style="--swatch:#fbbf24" aria-label="Amber"></button>
-              <button type="button" class="wallet-color-swatch category-color-swatch" data-cat-color="#a78bfa" style="--swatch:#a78bfa" aria-label="Violet"></button>
-              <input type="hidden" id="category-color" value="#30d158">
-              <button type="button" class="custom-color-trigger" id="category-custom-color-btn" aria-expanded="false" aria-controls="shared-color-popover" aria-label="Choose custom category color" title="Custom color"><span>+</span></button>
-            </div>
+            <input type="hidden" id="category-color" value="#D92B2B">
+            <div id="category-color-picker-mount"></div>
           </div>
         </div>
         <p class="form-error hidden" id="category-form-error" role="alert"></p>
@@ -846,15 +1089,98 @@
 
   <!-- Edit Profile Bottom Sheet / Modal -->
   <div class="modal-backdrop hidden" id="profile-modal" role="presentation">
-    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+    <section class="modal profile-modal" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
       <div class="sheet-handle" aria-hidden="true"></div>
       <div class="modal-heading">
         <div><p class="eyebrow">ACCOUNT SETTINGS</p><h2 id="profileModalTitle">Edit profile</h2></div>
         <button class="icon-button close-button" id="close-profile-modal" aria-label="Close">×</button>
       </div>
       <form id="profile-form">
-        <label class="form-label" for="profile-name">Full Name</label>
-        <input class="form-input" id="profile-name" type="text" placeholder="Your full name" maxlength="100" required>
+        <div class="profile-preview-row">
+          <div class="profile-avatar-preview" id="profile-avatar-preview" aria-label="Selected avatar preview">U</div>
+          <div class="profile-avatar-actions">
+            <label class="secondary-button compact-btn profile-upload-btn" for="profile-avatar-file">
+              <input type="file" id="profile-avatar-file" accept="image/*" hidden>
+              <span>Upload Photo</span>
+            </label>
+            <button type="button" class="text-button profile-remove-btn hidden" id="profile-avatar-remove">Remove</button>
+            <span class="profile-upload-hint">Auto-cropped 256×256 · Works offline</span>
+          </div>
+        </div>
+
+        <label class="form-label" for="profile-name">Display Name</label>
+        <input class="form-input" id="profile-name" type="text" placeholder="Your display name" maxlength="100" required>
+
+        <div class="profile-avatar-section">
+          <div class="profile-avatar-head">
+            <span class="form-label" style="margin:0;">Avatar</span>
+            <button type="button" class="profile-initials-btn" id="profile-avatar-initials-btn">Use Initials</button>
+          </div>
+          <div class="preset-avatar-grid" id="preset-avatar-grid" role="radiogroup" aria-label="Preset avatars"></div>
+        </div>
+
+        <div class="profile-theme-section">
+          <span class="form-label" style="margin:0 0 10px;">App Theme</span>
+          <div class="profile-theme-grid" id="profile-theme-grid" role="radiogroup" aria-label="App theme">
+            <button type="button" class="theme-card active" data-theme-choice="crimson" role="radio" aria-checked="true">
+              <span class="theme-card-top">
+                <span class="theme-card-swatches" aria-hidden="true">
+                  <i style="background:#D92B2B"></i>
+                  <i style="background:#22C55E"></i>
+                  <i style="background:#F97316"></i>
+                </span>
+                <span class="theme-card-check" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+              </span>
+              <strong>Yoriko Crimson</strong>
+              <span class="theme-card-desc">Signature red</span>
+            </button>
+            <button type="button" class="theme-card" data-theme-choice="emerald" role="radio" aria-checked="false">
+              <span class="theme-card-top">
+                <span class="theme-card-swatches" aria-hidden="true">
+                  <i style="background:#10B981"></i>
+                  <i style="background:#34D399"></i>
+                  <i style="background:#E06D53"></i>
+                </span>
+                <span class="theme-card-check" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+              </span>
+              <strong>Matcha Emerald</strong>
+              <span class="theme-card-desc">Calm botanical</span>
+            </button>
+            <button type="button" class="theme-card" data-theme-choice="sky" role="radio" aria-checked="false">
+              <span class="theme-card-top">
+                <span class="theme-card-swatches" aria-hidden="true">
+                  <i style="background:#3B82F6"></i>
+                  <i style="background:#38BDF8"></i>
+                  <i style="background:#F472B6"></i>
+                </span>
+                <span class="theme-card-check" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+              </span>
+              <strong>Kyoto Sky</strong>
+              <span class="theme-card-desc">Crisp fintech</span>
+            </button>
+            <button type="button" class="theme-card" data-theme-choice="mono" role="radio" aria-checked="false">
+              <span class="theme-card-top">
+                <span class="theme-card-swatches" aria-hidden="true">
+                  <i class="swatch-mono-primary"></i>
+                  <i class="swatch-mono-inflow"></i>
+                  <i class="swatch-mono-outflow"></i>
+                </span>
+                <span class="theme-card-check" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                </span>
+              </span>
+              <strong>Obsidian Mono</strong>
+              <span class="theme-card-desc">Pure editorial</span>
+            </button>
+          </div>
+        </div>
+
         <p class="form-error hidden" id="profile-form-error" role="alert"></p>
         <div class="modal-actions">
           <button type="button" class="secondary-button" id="cancel-profile-modal">Cancel</button>
@@ -864,28 +1190,152 @@
     </section>
   </div>
 
-  <!-- Shared Custom Dark-Mode Color Picker Popover -->
-  <div class="color-popover hidden" id="shared-color-popover" role="dialog" aria-label="Choose custom color">
-    <div class="color-popover-head">
-      <span class="color-popover-title">Custom Color</span>
-      <span class="color-popover-preview-pill" id="color-popover-preview-pill">
-        <span class="color-popover-preview-dot" id="color-popover-preview"></span>
-        <span id="color-popover-hex-label">#30d158</span>
-      </span>
-    </div>
-    <div class="color-spectrum-box" id="color-spectrum-box" role="slider" aria-label="Color saturation and brightness" tabindex="0">
-      <span class="color-spectrum-handle" id="color-spectrum-handle"></span>
-    </div>
-    <input type="range" class="color-hue-slider" id="color-hue-slider" min="0" max="360" value="142" aria-label="Color hue">
-    <div class="color-popover-hex-row">
-      <input type="text" class="form-input color-hex-input" id="color-popover-hex" placeholder="#30d158" maxlength="7" aria-label="Hex color code">
-      <button type="button" class="primary-button color-apply-btn" id="color-popover-apply">Apply</button>
-    </div>
+  <!-- Backup & Restore Vault Modal -->
+  <div class="modal-backdrop hidden" id="backup-modal" role="presentation">
+    <section class="modal wallet-modal backup-modal" role="dialog" aria-modal="true" aria-labelledby="backupModalTitle">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="modal-heading">
+        <div><p class="eyebrow">DATA &amp; MIGRATION</p><h2 id="backupModalTitle">Backup &amp; Restore</h2></div>
+        <button class="icon-button close-button" id="close-backup-modal" aria-label="Close">×</button>
+      </div>
+
+      <div class="backup-tabs" id="backup-tabs" role="tablist" aria-label="Backup and restore tabs" data-mode="export">
+        <span class="backup-tab-indicator" aria-hidden="true"></span>
+        <button type="button" class="backup-tab active" id="backup-tab-export" data-backup-tab="export" role="tab" aria-selected="true" aria-controls="backup-panel-export">Export Backup</button>
+        <button type="button" class="backup-tab" id="backup-tab-import" data-backup-tab="import" role="tab" aria-selected="false" aria-controls="backup-panel-import">Import / Migrate</button>
+      </div>
+
+      <div class="backup-panels">
+        <!-- Tab 1: Export -->
+        <div class="backup-panel" id="backup-panel-export" role="tabpanel" aria-labelledby="backup-tab-export">
+          <div class="backup-counts-grid" id="backup-export-counts" aria-label="Vault snapshot">
+            <div class="backup-stat">
+              <span class="backup-stat-icon is-wallets" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M2 10h20"/></svg>
+              </span>
+              <strong id="exp-count-wallets">0</strong>
+              <span>Wallets</span>
+            </div>
+            <div class="backup-stat">
+              <span class="backup-stat-icon is-categories" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+              </span>
+              <strong id="exp-count-categories">0</strong>
+              <span>Categories</span>
+            </div>
+            <div class="backup-stat">
+              <span class="backup-stat-icon is-txns" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M7 7h10v10"/></svg>
+              </span>
+              <strong id="exp-count-transactions">0</strong>
+              <span>Transactions</span>
+            </div>
+            <div class="backup-stat">
+              <span class="backup-stat-icon is-ious" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
+              </span>
+              <strong id="exp-count-debts">0</strong>
+              <span>IOUs</span>
+            </div>
+          </div>
+
+          <div class="backup-vault-hero">
+            <div class="backup-vault-hero-head">
+              <span class="backup-vault-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
+              <div class="backup-vault-copy">
+                <strong>Full Yoriko Backup</strong>
+                <p>Lossless JSON · Wallets, categories, transactions, IOUs &amp; settings · Works offline</p>
+              </div>
+            </div>
+            <button type="button" class="primary-button backup-vault-cta" id="backup-download-btn">Download JSON <span>↓</span></button>
+          </div>
+
+          <div class="backup-reports-divider"><span>SHAREABLE REPORTS</span></div>
+          <div class="backup-report-grid">
+            <button type="button" class="backup-report-tile" id="export-pdf-btn">
+              <span class="backup-tile-icon is-pdf" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              </span>
+              <span class="backup-tile-copy">
+                <strong>Export PDF</strong>
+                <span>Formatted statement</span>
+              </span>
+            </button>
+            <button type="button" class="backup-report-tile" id="export-csv-btn">
+              <span class="backup-tile-icon is-csv" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/></svg>
+              </span>
+              <span class="backup-tile-copy">
+                <strong>Export CSV</strong>
+                <span>Spreadsheet ready</span>
+              </span>
+            </button>
+          </div>
+
+          <p class="form-error hidden" id="backup-export-error" role="alert"></p>
+        </div>
+
+        <!-- Tab 2: Import / Migrate -->
+        <div class="backup-panel hidden" id="backup-panel-import" role="tabpanel" aria-labelledby="backup-tab-import">
+          <p class="backup-note">Restore a backup or migrate an older export safely. Re-importing the same file won't create duplicates.</p>
+
+          <label class="backup-dropzone" id="backup-dropzone" for="backup-file-input">
+            <input type="file" id="backup-file-input" accept=".json,application/json" hidden>
+            <span class="backup-drop-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </span>
+            <strong id="backup-file-label">Choose a .json backup file</strong>
+            <span class="backup-drop-sub" id="backup-file-hint">or drag &amp; drop here</span>
+            <span class="backup-drop-pills" aria-hidden="true">
+              <span>Yoriko JSON</span>
+              <span>Legacy Moneta</span>
+            </span>
+          </label>
+
+          <div class="backup-preview hidden" id="backup-preview">
+            <div class="backup-preview-head">
+              <span class="backup-format-badge" id="backup-format-badge">Yoriko Backup</span>
+              <span class="muted" id="backup-preview-meta"></span>
+            </div>
+            <div class="backup-counts-grid">
+              <div class="backup-stat"><strong id="imp-count-wallets">0</strong><span>Wallets</span></div>
+              <div class="backup-stat"><strong id="imp-count-categories">0</strong><span>Categories</span></div>
+              <div class="backup-stat"><strong id="imp-count-transactions">0</strong><span>Transactions</span></div>
+              <div class="backup-stat"><strong id="imp-count-debts">0</strong><span>IOUs</span></div>
+            </div>
+            <p class="backup-warn hidden" id="backup-skipped-warn"></p>
+
+            <div class="backup-mode-group" role="radiogroup" aria-label="Import mode">
+              <label class="backup-mode-option">
+                <input type="radio" name="backup-import-mode" value="merge" checked>
+                <div>
+                  <strong>Merge (Recommended)</strong>
+                  <span>Keep existing data, add new rows, update matching IDs</span>
+                </div>
+              </label>
+              <label class="backup-mode-option">
+                <input type="radio" name="backup-import-mode" value="replace">
+                <div>
+                  <strong>Replace All</strong>
+                  <span>Soft-delete existing data and replace it with this file</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <p class="form-error hidden" id="backup-import-error" role="alert"></p>
+          <div class="modal-actions">
+            <button type="button" class="secondary-button" id="cancel-backup-import">Close</button>
+            <button type="button" class="primary-button" id="backup-import-btn" disabled>Import Data <span>→</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <div class="toast hidden" id="toast" role="status"><span>✓</span><p>Transaction added successfully</p></div>
-  <script src="vendor/jspdf.umd.min.js"></script>
-  <script src="vendor/jspdf.plugin.autotable.min.js"></script>
-  <script src="app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>
